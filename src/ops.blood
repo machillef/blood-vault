@@ -1,0 +1,437 @@
+/// The commands. The command line and the MCP server both call `run`, and nothing else.
+namespace vault
+
+/// What a command answers: data, and for some a picture file.
+pub struct Reply { pub data: std.json.Value, pub picture: Option<str> = .None }
+
+/// The most that cached pictures may use on disk.
+const CACHE_MOST: u64 = 536870912
+
+pub bundle Machine = { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks }
+
+pub fn run(name: str, v: std.json.Value) -> Reply needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { Fault } {
+    let t = tool(name)?
+    fits(t, v)?
+    let p = place()?
+    match name {
+        "scan" => Reply { data: scan(p, v)? }
+        "refresh" => Reply { data: update(p)? }
+        "tag" => Reply { data: tag(p, v)? }
+        _ => {
+            let s = State.load(p)?
+            let ix = Index.open(p)
+            let done = try {
+                if ix.n == 0 && name != "stats" { fail Fault { code: "empty_vault", says: "the vault holds no files yet", hint: "Add a folder first: scan with roots. If there were files before, refresh." } }
+                match name {
+                    "search" => Reply { data: search(ix, s, v)? }
+                    "inspect" => Reply { data: inspect(ix, s, v)? }
+                    "preview" => preview(p, ix, v)?
+                    "contact-sheet" => sheet(p, ix, s, v)?
+                    "duplicates" => Reply { data: duplicates(ix, s, v)? }
+                    _ => Reply { data: stats(p, ix, s)? }
+                }
+            }
+            Index.close(move ix)
+            done?
+        }
+    }
+}
+
+priv fn update(p: Place) -> std.json.Value needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { Fault } {
+    let held = hold(p, false)?
+    defer std.sys.Fs.close_quiet(move held)
+    // Only now, or a scan that ends in between would lose its folders from the index.
+    let s = State.load(p)?
+    if s.roots.len() == 0 { fail Fault { code: "no_roots", says: "the vault has no folders yet", hint: "Add one: scan with roots." } }
+    let r = refresh(p, s)?
+    prune(p, CACHE_MOST)
+    r.json(std.sys.Clock.wall().ns / 1_000_000_000)
+}
+
+priv fn scan(p: Place, v: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { Fault } {
+    let held = hold(p, false)?
+    defer std.sys.Fs.close_quiet(move held)
+    let s = State.load(p)?
+    for given in strings(v, "roots") {
+        let path = std.sys.Fs.resolve(given) catch { std.sys.IoError { .. } => given.clone() }
+        let at_root = for i in 0..s.roots.len() { if s.roots[i].path == path { break i } } else { s.roots.len() }
+        if yes(v, "forget") {
+            if at_root == s.roots.len() { fail Fault { code: "no_root", says: "$path is not in the vault", hint: "stats lists the folders." } }
+            let _ = try s.roots.remove(at_root)
+            continue
+        }
+        let st = (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).ok()
+        if !(if st is .Some(x) { x.kind is .Dir } else { false }) { fail Fault { code: "no_folder", says: "$path is not a folder" } }
+        for r in s.roots {
+            if r.path != path && (inside(path, r.path) || inside(r.path, path)) { fail Fault { code: "overlap", says: "$path overlaps ${r.path}, which is in the vault", hint: "Forget one of them first, or search with under." } }
+        }
+        if at_root == s.roots.len() { s.roots.push(Root { path: path.clone() }) }
+        // Only options that are given change, so a plain rescan keeps the rest.
+        if !at(v, "ignore").is_null() { s.roots[at_root].ignore = strings(v, "ignore") }
+        if !at(v, "hidden").is_null() { s.roots[at_root].hidden = yes(v, "hidden") }
+        if !at(v, "all").is_null() { s.roots[at_root].gitignore = !yes(v, "all") }
+        if !at(v, "follow").is_null() { s.roots[at_root].follow = yes(v, "follow") }
+        if !at(v, "build").is_null() { s.roots[at_root].noise = yes(v, "build") }
+    }
+    if s.roots.len() == 0 && !yes(v, "forget") { fail Fault { code: "no_roots", says: "no folder was given", hint: "Name at least one folder." } }
+    s.save(p)?
+    let r = refresh(p, s)?
+    let o = std.json.object()
+    if r.json(std.sys.Clock.wall().ns / 1_000_000_000) is .Object { keys, values } { for i in 0..keys.len() { o.push(keys[i], values[i].clone()) } }
+    o.push("roots", list([x.json() for x in s.roots]))
+    o.finish()
+}
+
+priv fn limits(v: std.json.Value) -> Query needs { std.sys.Clock, std.sys.Fs } fails { Fault } {
+    let q = Query { sort: word(v, "sort") }
+    for w in word(v, "query").replace("/", " ").split(" ") { if w.trim() != "" { q.words.push(w.trim().clone()) } }
+    for k in strings(v, "kind") {
+        let id = for i in 0..KINDS.len() { if KINDS[i] == std.text.lower(k) { break i } } else { fail Fault { code: "bad_argument", says: "there is no kind \"$k\"", hint: "Kinds: ${std.text.join([x.clone() for x in KINDS], ", ")}." } }
+        q.kinds |= 1u64 << id
+    }
+    q.ext = [std.text.lower(e.replace(".", "").replace("*", "")) for e in strings(v, "ext")]
+    q.tags = strings(v, "tags")
+    if word(v, "under") != "" { q.under = std.sys.Fs.resolve(word(v, "under")) catch { std.sys.IoError { .. } => word(v, "under") } }
+    for i in 0..5 {
+        let (lo, hi) = (at(v, "min_${LIMITS[i]}"), at(v, "max_${LIMITS[i]}"))
+        let by: f64 = if i == 4 { 1000.0 } else { 1.0 }
+        if !lo.is_null() { q.least[i] = if i == 3 { size_of_text(lo) ?? 0 } else { ((lo.as_f64() ?? 0.0) * by).to_u64() } }
+        if !hi.is_null() { q.most[i] = if i == 3 { size_of_text(hi) ?? 0 } else { ((hi.as_f64() ?? 0.0) * by).to_u64() } }
+    }
+    let within = word(v, "within")
+    if within != "" {
+        let n = std.num.parse_f64(within[..within.len() - 1]) catch { std.Malformed { .. } => -1.0 }
+        let unit: f64 = match within[within.len() - 1..].clone() { "m" => 60.0, "h" => 3600.0, "d" => 86400.0, "w" => 604800.0, _ => -1.0 }
+        if n < 0.0 || unit < 0.0 { fail Fault { code: "bad_argument", says: "\"within\" cannot be \"$within\"", hint: "Use a number and m, h, d or w, such as 7d." } }
+        q.least[5] = (std.sys.Clock.wall().ns / 1_000_000 - (n * unit * 1000.0).to_i64()).to_u64()
+    }
+    q.twins = yes(v, "duplicates")
+    q.damaged = yes(v, "damaged")
+    q.animated = yes(v, "animated")
+    let sorts = ["", "relevance", "path", "size", "newest", "triangles", "pixels", "seconds"]
+    if !has(sorts, q.sort) { fail Fault { code: "bad_argument", says: "cannot sort by \"${q.sort}\"", hint: "Use relevance, path, size, newest, triangles, pixels or seconds." } }
+    q
+}
+
+/// One asset as answers show it. `full` adds what a list has no room for.
+pub fn describe(a: Asset, s: State, full: bool) -> std.json.Value {
+    let f = a.facts
+    let o = std.json.object()
+    o.push("path", text(a.path))
+    o.push("kind", text(f.kind.name()))
+    if f.format != "" { o.push("format", text(f.format)) }
+    o.push("size", count(a.size))
+    o.push("modified", text(std.time.format_rfc3339(std.time.Timestamp { ns: a.mtime / 1_000_000_000 * 1_000_000_000 })))
+    if f.width > 0 { o.push("width", count(f.width.to_u64())); o.push("height", count(f.height.to_u64())) }
+    if f.kind is .Image && f.width > 0 {
+        if full || f.flags & ALPHA != 0 { o.push("alpha", flag(f.flags & ALPHA != 0)) }
+        if full {
+            if f.channels > 0 { o.push("channels", count(f.channels.to_u64())) }
+            if f.depth > 0 { o.push("bits_per_channel", count(f.depth.to_u64())) }
+        }
+    }
+    if f.meshes > 0 || f.triangles > 0 {
+        o.push("triangles", count(f.triangles.to_u64()))
+        o.push("vertices", count(f.vertices.to_u64()))
+        o.push("meshes", count(f.meshes.to_u64()))
+        if full { o.push("nodes", count(f.nodes.to_u64())) }
+        o.push("materials", count(f.materials.to_u64()))
+        o.push("textures", count(f.textures.to_u64()))
+    }
+    if f.flags & BOXED != 0 {
+        o.push("dimensions", list([real((f.high[k] - f.low[k]).to_f64()) for k in 0..3]))
+        if full {
+            let b = std.json.object()
+            b.push("min", list([real(f.low[k].to_f64()) for k in 0..3]))
+            b.push("max", list([real(f.high[k].to_f64()) for k in 0..3]))
+            o.push("bounds", b.finish())
+        }
+    }
+    if f.clips.len() > 0 {
+        let most: u64 = if full { 500 } else { 12 }
+        o.push("clips", words(f.clips.view_of()[..std.num.min(f.clips.len(), most)]))
+        if f.clips.len() > most { o.push("more_clips", count(f.clips.len() - most)) }
+    }
+    if f.millis > 0 { o.push("seconds", real(f.millis.to_f64() / 1000.0)) }
+    if f.rate > 0 { o.push("sample_rate", count(f.rate.to_u64())) }
+    if f.rate > 0 && f.channels > 0 { o.push("sound_channels", count(f.channels.to_u64())) }
+    if f.lines > 0 { o.push("lines", count(f.lines.to_u64())) }
+    if s.tags.get_view(a.path) is .Some(t) { o.push("tags", words(t.view_of())) }
+    if f.flags & TWIN != 0 && !full { o.push("has_copies", flag(true)) }
+    if f.flags & LINKED != 0 { o.push("through_link", flag(true)) }
+    if f.note != "" { o.push(if f.flags & DAMAGED != 0 { "damaged" } else { "note" }, text(f.note)) }
+    o.finish()
+}
+
+priv fn slice_of(ids: [u64], v: std.json.Value, limit: u64, most: u64) -> Vec<u64> {
+    let from = std.num.min(number(v, "offset", 0), ids.len())
+    [ids[i] for i in from..std.num.min(from + std.num.clamp(number(v, "limit", limit), 1, most), ids.len())]
+}
+
+priv fn search(ix: Index, s: State, v: std.json.Value) -> std.json.Value needs { std.sys.Clock, std.sys.Fs } fails { Fault } {
+    let hits = limits(v)?.run(ix, s.tags)
+    let some = slice_of(hits.ids, v, 20, 1000)
+    let o = std.json.object()
+    o.push("total", count(hits.ids.len()))
+    o.push("shown", count(some.len()))
+    if hits.rough && hits.ids.len() > 0 { o.push("note", text("Nothing matches exactly. These are close.")) }
+    o.push("assets", list([describe(ix.asset(i), s, false) for i in some]))
+    o.finish()
+}
+
+/// The record for a path, an ending of a path, or a file name.
+priv fn pick(ix: Index, given: str) -> u64 needs { std.sys.Fs } fails { Fault } {
+    if given.starts_with("/") { if ix.locate(std.path.normalize(given)) is .Some(i) { return i } }
+    let real = std.sys.Fs.resolve(given) catch { std.sys.IoError { .. } => "" }
+    if real != "" { if ix.locate(real) is .Some(i) { return i } }
+    let want = std.text.lower(std.path.normalize(given))
+    let near: Vec<u64> = []
+    if !given.starts_with("/") && want != "" && want != "." {
+        for i in 0..ix.n {
+            let end = ix.name(i).1
+            let t = ix.text(i)
+            if end >= want.len() && t[end - want.len()..end].eq(want) && (end == want.len() || t[end - want.len() - 1] == '/') { near.push(i) }
+        }
+    }
+    if near.len() == 1 { return near[0] }
+    if near.len() > 1 {
+        let names = [ix.path(near[k]) for k in 0..std.num.min(near.len(), 5)]
+        fail Fault { code: "unclear", says: "${near.len()} assets end in \"$given\"", hint: "Name one of them: ${std.text.join(names, ", ")}" }
+    }
+    fail Fault { code: "no_asset", says: "\"$given\" is not in the vault", hint: "Find it with search. If it is new, refresh first." }
+}
+
+/// The asset as it is on disk now, and whether the index is behind.
+priv fn current(ix: Index, i: u64) -> (Asset, bool) needs { std.sys.Fs, std.sys.Process } fails { Fault } {
+    let a = ix.asset(i)
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(a.path)) catch { std.sys.IoError { .. } => fail Fault { code: "gone", says: "${a.path} is no longer there", hint: "Refresh the vault." } }
+    if st.len == a.size && st.modified.ns == a.mtime && st.changed.ns == ix.n64(i, CTIME).to_i64() { return (a, false) }
+    let f = Found { root: a.root, rel: a.rel.clone(), path: a.path.clone(), size: st.len, mtime: st.modified.ns, ctime: st.changed.ns, ino: st.inode, dev: st.dev, linked: a.facts.flags & LINKED != 0 }
+    let facts = learn(f, ix.roots[a.root.to_u64()])
+    (Asset { root: a.root, path: a.path.clone(), rel: a.rel.clone(), size: st.len, mtime: st.modified.ns, ctime: st.changed.ns, hash: "", facts }, true)
+}
+
+priv fn inspect(ix: Index, s: State, v: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Process } fails { Fault } {
+    let i = pick(ix, word(v, "path"))?
+    let (a, late) = current(ix, i)?
+    let hash = a.hash.clone()
+    if hash == "" { if hash_file(a.path) is .Some(h) { for b in h { hash.push(hex(b)) } } }
+    let o = std.json.object()
+    o.push("root", text(ix.roots[a.root.to_u64()]))
+    o.push("blake3_128", text(hash))
+    if late { o.push("note", text("This file changed after the last refresh. These facts are fresh, the index is behind.")) }
+    if !late && a.facts.flags & TWIN != 0 {
+        let others: Vec<str> = []
+        for k in 0..ix.n { if k != i && ix.flags(k) & TWIN != 0 && ix.n64(k, SIZE) == a.size && ix.n64(k, HASH) == ix.n64(i, HASH) && ix.n64(k, HASH + 8) == ix.n64(i, HASH + 8) { others.push(ix.path(k)) } }
+        o.push("copies", words(others))
+    }
+    let more = o.finish()
+    let base = describe(a, s, true)
+    if base is .Object { keys, values } {
+        let all = std.json.object()
+        for k in 0..keys.len() { all.push(keys.get(k), values.get(k).clone()) }
+        if more is .Object { keys: extra, values: given } { for k in 0..extra.len() { all.push(extra.get(k), given.get(k).clone()) } }
+        return all.finish()
+    }
+    base
+}
+
+/// Every folder and file that holds sources: the roots, and what followed links lead to.
+priv fn guarded(ix: Index) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for r in ix.roots { out.push(r.clone()); out.push(std.sys.Fs.resolve(r) catch { std.sys.IoError { .. } => continue }) }
+    let seen: Set<str> = Set.new()
+    for i in 0..ix.n {
+        if ix.flags(i) & LINKED == 0 { continue }
+        // Any part of the path can be the link, also one inside a followed folder.
+        let path = ix.path(i)
+        for k in ix.roots[ix.root(i)].len() + 1..=path.len() {
+            if (k < path.len() && path.byte(k) != '/') || !seen.insert(path[..k].clone()) { continue }
+            let real = std.sys.Fs.resolve(path[..k].clone()) catch { std.sys.IoError { .. } => continue }
+            if !(for d in out { if inside(real, d) { break true } } else { false }) { out.push(real) }
+        }
+    }
+    out
+}
+
+/// Copies a picture where the user wants it, but never over a source or into a folder that holds them.
+priv fn hand_out(ix: Index, out: str, bytes: [u8]) -> str needs { std.sys.Fs } fails { Fault } {
+    let full = std.sys.Fs.resolve(out) catch { std.sys.IoError { .. } => fail Fault { code: "no_write", says: "the folder of $out does not exist" } }
+    for r in guarded(ix) { if inside(full, r) { fail Fault { code: "read_only", says: "$full lies in the indexed folder $r, which is never written to", hint: "Choose a place outside, or leave out away." } } }
+    // The same file can also have a name elsewhere, through a hard link or a mount.
+    if (try std.sys.Fs.stat(full)).ok() is .Some(st) {
+        for i in 0..ix.n {
+            if ix.n64(i, INO) != st.inode || ix.n64(i, DEV) != st.dev { continue }
+            let now = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(ix.path(i))) catch { std.sys.IoError { .. } => continue }
+            if now.inode == st.inode && now.dev == st.dev { fail Fault { code: "read_only", says: "$full is the indexed file ${ix.path(i)}", hint: "Choose another name, or leave out away." } }
+        }
+    }
+    if !full.ends_with(".png") { fail Fault { code: "bad_argument", says: "out must end in .png" } }
+    std.sys.Fs.write_atomic(full, bytes) catch { std.sys.IoError { .. } => fail Fault { code: "no_write", says: "cannot write $full" } }
+    full
+}
+
+priv fn preview(p: Place, ix: Index, v: std.json.Value) -> Reply needs { std.sys.Fs, std.sys.Process } fails { Fault } {
+    let (a, _) = current(ix, pick(ix, word(v, "path"))?)?
+    let side = std.num.clamp(number(v, "size", 512), 32, 2048).to_u32()
+    let turn = at(v, "turn").as_f64() ?? 0.0
+    let shown = picture(p, a, ix.roots[a.root.to_u64()], side, turn - (turn / 360.0).floor() * 360.0)?
+    let path = if word(v, "out") != "" { hand_out(ix, word(v, "out"), shown.bytes)? } else { shown.path.clone() }
+    let o = std.json.object()
+    o.push("picture", text(path))
+    o.push("asset", text(a.path))
+    o.push("gist", text(gist(a)))
+    if shown.trouble != "" { o.push("not_drawn", text(shown.trouble)) }
+    Reply { data: o.finish(), picture: .Some(path) }
+}
+
+priv fn sheet(p: Place, ix: Index, s: State, v: std.json.Value) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { Fault } {
+    let hits = limits(v)?.run(ix, s.tags)
+    if hits.ids.len() == 0 { fail Fault { code: "no_match", says: "nothing matches, so there is no sheet", hint: "Try fewer words or filters with search." } }
+    // As they are on disk now, like preview. One that is gone becomes a card.
+    let assets: Vec<Asset> = []
+    for i in slice_of(hits.ids, v, 30, 120) { if (try current(ix, i)).ok() is .Some(now) { assets.push(now.0.clone()) } else { assets.push(ix.asset(i)) } }
+    if assets.len() == 0 { fail Fault { code: "no_match", says: "there are only ${hits.ids.len()} matches", hint: "Use a smaller offset." } }
+    let first = std.num.min(number(v, "offset", 0), hits.ids.len())
+    let title = word(v, "title")
+    if title == "" { title = word(v, "query") }
+    if title == "" { title = std.text.join(strings(v, "kind"), ", ") }
+    if title == "" { title = "all assets" }
+    let note = "${first + 1} to ${first + assets.len()} of ${grouped(hits.ids.len())}"
+    let (img, troubles) = contact_sheet(p, assets, ix.roots, Sheet { title, note, columns: number(v, "columns", 0), cell: std.num.clamp(number(v, "cell", 220), 64, 512).to_u32(), first })?
+    let bytes = png(img)?
+    let path: str = ""
+    if word(v, "out") != "" { path = hand_out(ix, word(v, "out"), bytes)? } else {
+        private_dir(p.pictures())?
+        let key = std.hash.blake3(bytes)
+        path = "${p.pictures()}/sheet-"
+        for k in 0..8 { path.push(hex(key[k])) }
+        path.push(".png")
+        write_private(path, bytes)?
+    }
+    let o = std.json.object()
+    o.push("picture", text(path))
+    o.push("width", count(img.w.to_u64()))
+    o.push("height", count(img.h.to_u64()))
+    o.push("total", count(hits.ids.len()))
+    o.push("shown", count(assets.len()))
+    if hits.rough { o.push("note", text("Nothing matches exactly. These are close.")) }
+    let rows: Vec<std.json.Value> = []
+    for i in 0..assets.len() {
+        let r = std.json.object()
+        r.push("number", count(first + i + 1))
+        r.push("path", text(assets[i].path))
+        r.push("gist", text(gist(assets[i])))
+        if troubles[i] != "" { r.push("not_drawn", text(troubles[i])) }
+        rows.push(r.finish())
+    }
+    o.push("assets", list(rows))
+    Reply { data: o.finish(), picture: .Some(path) }
+}
+
+priv fn duplicates(ix: Index, s: State, v: std.json.Value) -> std.json.Value needs { std.sys.Clock, std.sys.Fs } fails { Fault } {
+    let q = limits(v)?
+    q.twins = true
+    let wanted: Set<u64> = Set.new()
+    for i in q.run(ix, s.tags).ids { wanted.insert(i) }
+    // A match brings its copies along, wherever they are.
+    let every = [i for i in 0..ix.n]
+    let groups: Vec<(u64, Vec<u64>)> = []
+    for g in copies(ix, every) { if (for i in g.1 { if wanted.contains(i) { break true } } else { false }) { groups.push(g.clone()) } }
+    let wasted: u64 = 0
+    for g in groups { wasted += g.0 * (g.1.len() - 1) }
+    let shown: Vec<std.json.Value> = []
+    for k in 0..std.num.min(groups.len(), std.num.clamp(number(v, "limit", 20), 1, 1000)) {
+        let o = std.json.object()
+        o.push("size", count(groups[k].0))
+        o.push("wasted", count(groups[k].0 * (groups[k].1.len() - 1)))
+        o.push("paths", list([text(ix.path(i)) for i in groups[k].1]))
+        shown.push(o.finish())
+    }
+    let o = std.json.object()
+    o.push("total", count(groups.len()))
+    o.push("shown", count(shown.len()))
+    o.push("wasted", count(wasted))
+    o.push("groups", list(shown))
+    o.finish()
+}
+
+priv fn tag(p: Place, v: std.json.Value) -> std.json.Value needs { std.sys.Fs } fails { Fault } {
+    let (add, remove) = (strings(v, "add"), strings(v, "remove"))
+    if add.len() + remove.len() == 0 { fail Fault { code: "bad_argument", says: "there is nothing to add or remove", hint: "Give add, remove or both." } }
+    for t in add { if t.trim() == "" || t.contains(",") || t.contains("\n") { fail Fault { code: "bad_argument", says: "\"$t\" cannot be a tag", hint: "A tag is a word or a few, without commas." } } }
+    let held = hold(p, true)?
+    defer std.sys.Fs.close_quiet(move held)
+    let s = State.load(p)?
+    let ix = Index.open(p)
+    let found = try { [ix.path(pick(ix, x)?) for x in strings(v, "paths")] }
+    Index.close(move ix)
+    let paths = found?
+    let rows: Vec<std.json.Value> = []
+    for path in paths {
+        let have = s.tags.get(path) ?? []
+        have.retain { t => !remove.contains(t) }
+        for t in add { if !have.contains(t) { have.push(t.clone()) } }
+        have.sort()
+        let o = std.json.object()
+        o.push("path", text(path))
+        o.push("tags", words(have))
+        rows.push(o.finish())
+        if have.len() > 0 { s.tags.insert(path.clone(), have) } else { s.tags.remove(path) }
+    }
+    s.save(p)?
+    let o = std.json.object()
+    o.push("assets", list(rows))
+    o.finish()
+}
+
+priv fn stats(p: Place, ix: Index, s: State) -> std.json.Value needs { std.sys.Fs } fails { Fault } {
+    let n: [u64; 11] = [0; 11]
+    let bytes: [u64; 11] = [0; 11]
+    let (total, damaged) = (0u64, 0u64)
+    for i in 0..ix.n {
+        let k = ix.kind(i)
+        n[k] += 1
+        bytes[k] += ix.n64(i, SIZE)
+        total += ix.n64(i, SIZE)
+        if ix.flags(i) & DAMAGED != 0 { damaged += 1 }
+    }
+    let kinds = std.json.object()
+    for k in 0..11 {
+        if n[k] == 0 { continue }
+        let o = std.json.object()
+        o.push("files", count(n[k]))
+        o.push("size", count(bytes[k]))
+        kinds.push(KINDS[k], o.finish())
+    }
+    let (groups, wasted) = (0u64, 0u64)
+    let every = [i for i in 0..ix.n]
+    for g in copies(ix, every) { groups += 1; wasted += g.0 * (g.1.len() - 1) }
+    let used: Map<str, u64> = Map.new()
+    s.tags.for_each { _, list => for t in list { let c = used.get(t) ?? 0; used.insert(t.clone(), c + 1) } }
+    let names = used.keys()
+    names.sort()
+    let tags = std.json.object()
+    for t in names { tags.push(t, count(used.get(t) ?? 0)) }
+    let o = std.json.object()
+    o.push("files", count(ix.n))
+    o.push("size", count(total))
+    o.push("kinds", kinds.finish())
+    let twins = std.json.object()
+    twins.push("groups", count(groups))
+    twins.push("wasted", count(wasted))
+    o.push("duplicates", twins.finish())
+    o.push("damaged", count(damaged))
+    o.push("tags", tags.finish())
+    o.push("roots", list([r.json() for r in s.roots]))
+    let last = std.json.Value.parse(std.sys.Fs.read_text("${p.cache}/last.json") ?? "null") ?? .Null
+    if !last.is_null() { o.push("last_refresh", last) }
+    let size = if (try std.sys.Fs.stat(p.index())).ok() is .Some(st) { st.len } else { 0 }
+    let pictures: u64 = 0
+    for e in std.sys.Fs.list(p.pictures()) ?? [] { if (try std.sys.Fs.stat("${p.pictures()}/${e.name}")).ok() is .Some(st) { pictures += st.len } }
+    let disk = std.json.object()
+    disk.push("index", count(size))
+    disk.push("pictures", count(pictures))
+    o.push("vault_size", disk.finish())
+    o.finish()
+}

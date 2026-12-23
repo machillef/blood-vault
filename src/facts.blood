@@ -1,0 +1,328 @@
+/// What a file is, read from its first bytes and only as much more as the format needs.
+namespace vault
+
+const HEAD_BYTES: u64 = 65536
+/// Larger text files are not counted, and larger OBJ files are not read.
+const TEXT_MOST: u64 = 268435456
+
+@inline
+priv fn be16(b: [u8], i: u64) -> u32 { (b[i].to_u32() << 8) | b[i + 1].to_u32() }
+@inline
+priv fn be32(b: [u8], i: u64) -> u32 { (be16(b, i) << 16) | be16(b, i + 2) }
+@inline
+priv fn le16(b: [u8], i: u64) -> u32 { b[i].to_u32() | (b[i + 1].to_u32() << 8) }
+@inline
+priv fn le32(b: [u8], i: u64) -> u32 { std.bytes.load_u32_le(b, i) }
+priv fn starts(b: [u8], at: u64, word: [u8]) -> bool { b.len() >= at + word.len() && b[at..at + word.len()].eq(word) }
+
+/// Everything the vault keeps about a file. Damage becomes a note, never a failure.
+pub fn learn(f: Found, root: str) -> Facts needs { std.sys.Fs, std.sys.Process } {
+    let ext = extension(f.path)
+    let x = Facts { kind: kind_of(ext), format: tag_of(ext) }
+    let fd = std.sys.Fs.open(f.path, .ReadNonBlock) catch { std.sys.IoError { .. } => { x.note = "the file cannot be opened"; x.flags |= DAMAGED; return x } }
+    let done = try inspect_file(fd, f, root, ext, mut x)
+    std.sys.Fs.close_quiet(move fd)
+    if done is .Err(e) { x.note = e.says.clone(); x.flags |= DAMAGED }
+    x
+}
+priv fn tag_of(ext: str) -> str {
+    let up = std.text.upper(ext)
+    if up == "JPG" { "JPEG" } else if up == "GLTF" { "glTF" } else if up.len() > 8 { "" } else { up }
+}
+
+priv fn inspect_file(fd: std.os.Fd, f: Found, root: str, ext: str, mut x: Facts) needs { std.sys.Fs, std.sys.Process } fails { Broken } {
+    if f.size == 0 {
+        x.note = "the file is empty"
+        if !textual(x.kind, ext) && !(x.kind is .Other) { x.flags |= DAMAGED }
+        return
+    }
+    let bytes = cut(fd, 0, std.num.min(f.size, HEAD_BYTES))?
+    let b = bytes.view_of()
+    match x.kind {
+        .Image => if ext == "svg" { count_lines(fd, f.size, b, mut x)? } else { image_facts(fd, f.size, b, ext, mut x)? },
+        .Model => {
+            if ext == "glb" || ext == "gltf" {
+                let c = Chunks.read(fd, f.size)?
+                let g = Gltf.open(c, f.path, root)?
+                g.facts(fd, mut x)?
+            } else if ext == "obj" {
+                if f.size > TEXT_MOST { fail Broken { says: "the file is too large to read" } }
+                let all = if f.size > b.len() { cut(fd, 0, f.size)? } else { bytes.clone() }
+                let o = obj_read(all.view_of())?
+                x.vertices = o.vertices.to_u32()
+                x.triangles = (o.mesh.tri.len() / 3).to_u32()
+                x.meshes = o.groups.to_u32()
+                x.materials = o.materials.len().to_u32()
+                if o.mesh.bounds() is .Some(box) { x.low = box.0; x.high = box.1; x.flags |= BOXED }
+                let l = Load { left: HEAVY / 4 }
+                x.textures = o.dress(f.path, root, false, mut l).to_u32()
+            }
+        }
+        .Audio => audio_facts(fd, f.size, b, f.path, mut x)?,
+        .Video => ask_ffprobe(f.path, mut x),
+        _ => if textual(x.kind, ext) || x.kind is .Other { count_lines(fd, f.size, b, mut x)? },
+    }
+}
+
+priv fn count_lines(fd: std.os.Fd, size: u64, head: [u8], mut x: Facts) needs { std.sys.Fs } fails { Broken } {
+    if head.find_byte(0, head.len(), 0) < head.len() {
+        if !(x.kind is .Other) { x.note = "this holds binary data"; x.kind = .Other }
+        return
+    }
+    if x.kind is .Other { x.kind = .Doc; x.format = "TEXT" }
+    if size > TEXT_MOST { return }
+    let (n, at, last) = (0u64, 0u64, 0u8)
+    while at < size {
+        let part = cut(fd, at, std.num.min(size - at, 1048576))?
+        let b = part.view_of()
+        n += std.bytes.count_byte(b, '\n')
+        last = b[b.len() - 1]
+        at += b.len()
+    }
+    if last != '\n' { n += 1 }
+    x.lines = std.num.min(n, 4294967295).to_u32()
+}
+
+priv fn shape(mut x: Facts, w: u32, h: u32, channels: u8, depth: u8, alpha: bool) fails { Broken } {
+    if w == 0 || h == 0 { fail Broken { says: "the picture has no size" } }
+    x.width = w
+    x.height = h
+    x.channels = channels
+    x.depth = depth
+    if alpha { x.flags |= ALPHA }
+}
+
+priv fn image_facts(fd: std.os.Fd, size: u64, b: [u8], ext: str, mut x: Facts) needs { std.sys.Fs } fails { Broken } {
+    let said = x.format.clone()
+    if starts(b, 0, b"\x89PNG\r\n\x1a\n") {
+        x.format = "PNG"
+        if b.len() < 33 { fail Broken { says: "the file is cut off" } }
+        let kind = b[25]
+        // Transparency of a palette or a key colour comes in a chunk before the pixels.
+        let (at, alpha) = (33u64, kind == 4 || kind == 6)
+        while at + 8 <= b.len() && !starts(b, at + 4, b"IDAT") {
+            if starts(b, at + 4, b"tRNS") { alpha = true }
+            at += 12 + be32(b, at).to_u64()
+        }
+        shape(mut x, be32(b, 16), be32(b, 20), match kind { 0 => 1, 4 => 2, 6 => 4, _ => 3 }, b[24], alpha)?
+        let tail = cut(fd, size - 12, 12)?
+        if !starts(tail.view_of(), 4, b"IEND") && std.bytes.find(b, 0, b.len(), b"IEND") == b.len() && size < 67108864 {
+            let end = cut(fd, size - std.num.min(size, 65536), std.num.min(size, 65536))?
+            if std.bytes.find(end.view_of(), 0, end.len(), b"IEND") == end.len() { fail Broken { says: "the picture is cut off" } }
+        }
+    } else if starts(b, 0, b"\xff\xd8\xff") {
+        x.format = "JPEG"
+        let at: u64 = 2
+        for _ in 0..4096 {
+            let m = cut(fd, at, 10)?
+            let c = m.view_of()
+            if c[0] != 0xff { fail Broken { says: "the JPEG header is damaged" } }
+            let mark = c[1]
+            if mark == 0xff { at += 1; continue }
+            if mark >= 0xc0 && mark <= 0xcf && mark != 0xc4 && mark != 0xc8 && mark != 0xcc {
+                return shape(mut x, be16(c, 7), be16(c, 5), cut(fd, at + 9, 1)?.byte(0), c[4], false)?
+            }
+            if mark == 0xda || mark == 0xd9 { break }
+            at += 2 + be16(c, 2).to_u64()
+        }
+        fail Broken { says: "the JPEG has no size" }
+    } else if starts(b, 0, b"RIFF") && starts(b, 8, b"WEBP") {
+        x.format = "WebP"
+        if b.len() < 30 { fail Broken { says: "the file is cut off" } }
+        if le32(b, 4).to_u64() + 8 > size { x.note = "the picture is cut off"; x.flags |= DAMAGED }
+        if starts(b, 12, b"VP8X") {
+            let alpha = b[20] & 16 != 0
+            shape(mut x, (le16(b, 24) | (b[26].to_u32() << 16)) + 1, (le16(b, 27) | (b[29].to_u32() << 16)) + 1, if alpha { 4 } else { 3 }, 8, alpha)?
+        } else if starts(b, 12, b"VP8L") {
+            let v = le32(b, 21)
+            let alpha = (v >> 28) & 1 == 1
+            shape(mut x, (v & 16383) + 1, ((v >> 14) & 16383) + 1, if alpha { 4 } else { 3 }, 8, alpha)?
+        } else { shape(mut x, le16(b, 26) & 16383, le16(b, 28) & 16383, 3, 8, false)? }
+    } else if starts(b, 0, b"BM") && b.len() >= 30 {
+        x.format = "BMP"
+        let bits = le16(b, 28).to_u8()
+        let high = le32(b, 22).to_i32()
+        shape(mut x, le32(b, 18), if high < 0 { (0 - high.to_i64()).to_u32() } else { high.to_u32() }, if bits == 32 { 4 } else { 3 }, if bits < 8 { bits } else { 8 }, bits == 32)?
+    } else if starts(b, 0, b"GIF8") && b.len() >= 13 {
+        x.format = "GIF"
+        shape(mut x, le16(b, 6), le16(b, 8), 3, 8, false)?
+    } else if starts(b, 0, b"qoif") && b.len() >= 14 {
+        x.format = "QOI"
+        shape(mut x, be32(b, 4), be32(b, 8), b[12], 8, b[12] == 4)?
+    } else if starts(b, 0, b"DDS ") && b.len() >= 128 {
+        x.format = "DDS"
+        shape(mut x, le32(b, 16), le32(b, 12), 4, 8, le32(b, 80) & 1 == 1)?
+    } else if starts(b, 0, b"\xabKTX 20") && b.len() >= 48 {
+        x.format = "KTX2"
+        shape(mut x, le32(b, 20), std.num.max(le32(b, 24), 1), 0, 0, false)?
+    } else if starts(b, 0, b"8BPS") && b.len() >= 26 {
+        x.format = "PSD"
+        shape(mut x, be32(b, 18), be32(b, 14), be16(b, 12).to_u8(), be16(b, 22).to_u8(), false)?
+    } else if ext == "tga" {
+        let .Some(t) = tga_size(b) else { fail Broken { says: "the TGA header is damaged" } }
+        shape(mut x, t.0, t.1, t.3, t.2, t.3 == 4)?
+    } else if ext == "png" || ext == "jpg" || ext == "jpeg" || ext == "webp" || ext == "bmp" || ext == "gif" || ext == "qoi" {
+        fail Broken { says: "this is not a picture" }
+    }
+    if ext != "tga" && said != "" && x.format != said { x.note = "the name says $said, the content is ${x.format}" }
+}
+
+priv fn length(mut x: Facts, frames: u64, rate: u64, channels: u64) {
+    x.rate = rate.to_u32()
+    x.channels = std.num.min(channels, 255).to_u8()
+    if rate > 0 && frames < 1_000_000_000_000_000 { x.millis = std.num.min(frames * 1000 / rate, 4294967295).to_u32() }
+}
+
+priv fn audio_facts(fd: std.os.Fd, size: u64, b: [u8], path: str, mut x: Facts) needs { std.sys.Fs, std.sys.Process } fails { Broken } {
+    if starts(b, 0, b"RIFF") && starts(b, 8, b"WAVE") {
+        x.format = "WAV"
+        let w = wav_parts(fd, size)?
+        x.depth = w.bits.to_u8()
+        x.note = w.trouble()
+        // Only samples of a known size tell the length. For other codings the file may say it itself.
+        length(mut x, if x.note == "" { w.len / w.frame } else { w.samples }, w.rate, w.channels)
+        if w.lost { fail Broken { says: "the sound is cut off" } }
+    } else if starts(b, 0, b"fLaC") && b.len() >= 26 {
+        x.format = "FLAC"
+        let v = (be32(b, 18).to_u64() << 32) | be32(b, 22).to_u64()
+        x.depth = (((v >> 36) & 31) + 1).to_u8()
+        length(mut x, v & 0xf_ffff_ffff, v >> 44, ((v >> 41) & 7) + 1)
+    } else if starts(b, 0, b"OggS") {
+        x.format = "OGG"
+        let (rate, channels, skip) = (0u64, 0u64, 0u64)
+        let v = std.bytes.find(b, 0, b.len(), b"\x01vorbis")
+        let o = std.bytes.find(b, 0, b.len(), b"OpusHead")
+        if v + 16 <= b.len() { channels = b[v + 11].to_u64(); rate = le32(b, v + 12).to_u64() }
+        // Opus counts its places at 48 kHz whatever the source was.
+        else if o + 12 <= b.len() { x.format = "OPUS"; channels = b[o + 9].to_u64(); rate = 48000; skip = le16(b, o + 10).to_u64() }
+        else { fail Broken { says: "this Ogg file holds no Vorbis or Opus sound" } }
+        // The last page says where the sound ends.
+        let n = std.num.min(size, 131072)
+        let tail = cut(fd, size - n, n)?
+        let t = tail.view_of()
+        let i = n
+        while i > 0 {
+            i -= 1
+            if t[i] == 'O' && starts(t, i, b"OggS") && i + 14 <= n {
+                let end = le32(t, i + 6).to_u64() | (le32(t, i + 10).to_u64() << 32)
+                if end >> 63 == 0 { length(mut x, if end > skip { end - skip } else { 0 }, rate, channels); return }
+            }
+        }
+        fail Broken { says: "the sound is cut off" }
+    } else if starts(b, 0, b"ID3") || (b.len() > 4 && b[0] == 0xff && b[1] & 0xe0 == 0xe0) {
+        x.format = "MP3"
+        mp3_facts(fd, size, b, mut x)?
+    } else if extension(path) == "wav" || extension(path) == "flac" || extension(path) == "mp3" || extension(path) == "ogg" {
+        fail Broken { says: "this is not a sound file" }
+    } else { ask_ffprobe(path, mut x) }
+}
+
+/// `coding` is the format number of the file: 1 whole numbers, 3 floats, 6 A-law, 7 mu-law. `samples` is what
+/// the file itself says about its length, or zero.
+pub struct Wave { pub at: u64, pub len: u64, pub rate: u64, pub channels: u64, pub bits: u64, pub frame: u64, pub coding: u64, pub samples: u64, pub lost: bool }
+
+/// Why the samples cannot be read, or nothing.
+pub fn Wave.trouble(w: Wave) -> str {
+    let size = w.frame / w.channels
+    let good = w.frame == size * w.channels && match w.coding { 1 => size >= 1 && size <= 4 && size == (w.bits + 7) / 8, 3 => (size == 4 || size == 8) && size * 8 == w.bits, 6 | 7 => size == 1, _ => false }
+    if good { "" } else { "WAV coding ${w.coding} with ${w.bits} bits is not supported" }
+}
+/// The loudness that one byte of A-law or mu-law stands for, from -1 to 1.
+pub fn law(b: u8, a_law: bool) -> f64 {
+    let x = (if a_law { b ^ 0x55 } else { b ^ 0xff }).to_i64()
+    let (low, step) = (x & 15, (x >> 4) & 7)
+    let v = if !a_law { (((low << 3) + 132) << step) - 132 } else if step == 0 { (low << 4) + 8 } else { ((low << 4) + 264) << (step - 1) }
+    // The top bit means plus in A-law and minus in mu-law.
+    (if (x > 127) == a_law { v } else { 0 - v }).to_f64() / 32768.0
+}
+
+/// Finds the samples of a WAV file.
+pub fn wav_parts(fd: std.os.Fd, size: u64) -> Wave needs { std.sys.Fs } fails { Broken } {
+    let w = Wave { at: 0, len: 0, rate: 0, channels: 0, bits: 0, frame: 0, coding: 0, samples: 0, lost: false }
+    let at: u64 = 12
+    for _ in 0..1024 {
+        if at + 8 > size { break }
+        let c = cut(fd, at, 8)?
+        let n = le32(c.view_of(), 4).to_u64()
+        if starts(c.view_of(), 0, b"fmt ") && n >= 16 {
+            let f = cut(fd, at + 8, if n >= 40 { 40 } else { 16 })?
+            let v = f.view_of()
+            w.channels = le16(v, 2).to_u64()
+            w.rate = le32(v, 4).to_u64()
+            w.bits = le16(v, 14).to_u64()
+            w.frame = le16(v, 12).to_u64()
+            w.coding = le16(v, 0).to_u64()
+            // The long form keeps the real number at the start of an identifier that always ends the same.
+            if w.coding == 65534 && n >= 40 && starts(v, 26, b"\x00\x00\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71") { w.coding = le16(v, 24).to_u64() }
+        } else if starts(c.view_of(), 0, b"fact") && n >= 4 {
+            w.samples = le32(cut(fd, at + 8, 4)?.view_of(), 0).to_u64()
+        } else if starts(c.view_of(), 0, b"data") {
+            w.at = at + 8
+            w.lost = w.at + n > size
+            w.len = if w.lost { size - w.at } else { n }
+            break
+        }
+        at += 8 + n + n % 2
+    }
+    if w.frame == 0 || w.channels == 0 || w.rate == 0 || w.at == 0 { fail Broken { says: "the WAV header is damaged" } }
+    w
+}
+
+priv fn mp3_facts(fd: std.os.Fd, size: u64, b: [u8], mut x: Facts) needs { std.sys.Fs } fails { Broken } {
+    let from: u64 = 0
+    if starts(b, 0, b"ID3") && b.len() >= 10 {
+        from = 10 + ((b[6] & 127).to_u64() << 21 | (b[7] & 127).to_u64() << 14 | (b[8] & 127).to_u64() << 7 | (b[9] & 127).to_u64())
+    }
+    if from >= size { fail Broken { says: "the sound is cut off" } }
+    let part = cut(fd, from, std.num.min(size - from, 65536))?
+    let d = part.view_of()
+    let i: u64 = 0
+    while i + 200 < d.len() {
+        let (one, two) = (d[i + 1], d[i + 2])
+        let version = (one >> 3) & 3
+        let layer = (one >> 1) & 3
+        let rate = (two >> 4).to_u64()
+        let speed = ((two >> 2) & 3).to_u64()
+        if d[i] != 0xff || one & 0xe0 != 0xe0 || version == 1 || layer != 1 || rate == 0 || rate == 15 || speed == 3 { i += 1; continue }
+        let first = version == 3
+        let kbit: [u64; 15] = if first { [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320] } else { [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160] }
+        let base: [u64; 3] = [44100, 48000, 32000]
+        let hz = base[speed] / (match version { 3 => 1, 2 => 2, _ => 4 })
+        let mono = d[i + 3] >> 6 == 3
+        let samples: u64 = if first { 1152 } else { 576 }
+        let step = samples / 8 * kbit[rate] * 1000 / hz + ((two >> 1) & 1).to_u64()
+        // A second frame right after the first shows that this is no chance match.
+        if i + step + 1 < d.len() && !(d[i + step] == 0xff && d[i + step + 1] & 0xe0 == 0xe0) { i += 1; continue }
+        let info = i + 4 + (if first { if mono { 17 } else { 32 } } else { if mono { 9 } else { 17 } })
+        let frames = (size - from - i) / std.num.max(step, 1)
+        if (starts(d, info, b"Xing") || starts(d, info, b"Info")) && d[info + 7] & 1 == 1 { frames = be32(d, info + 8).to_u64() }
+        else if starts(d, i + 36, b"VBRI") { frames = be32(d, i + 50).to_u64() }
+        return length(mut x, frames * samples, hz, if mono { 1 } else { 2 })
+    }
+    fail Broken { says: "the file holds no MP3 sound" }
+}
+
+/// Size and length from ffprobe where it is installed. Without it the asset just has no such facts.
+priv fn ask_ffprobe(path: str, mut x: Facts) needs { std.sys.Process } {
+    let c = std.sys.command("ffprobe")
+    for a in ["-v", "error", "-protocol_whitelist", "file", "-of", "json", "-show_entries", "format=duration:stream=codec_type,codec_name,width,height,sample_rate,channels", "file:$path"] { std.sys.arg(mut c, a) }
+    c.timeout_ns = 10_000_000_000
+    let out = std.sys.Process.run_status(c) catch { std.sys.IoError { .. } => { x.note = "no ffprobe, so size and length are unknown"; return } }
+    let v = std.json.Value.parse(out.stdout) ?? .Null
+    let streams = at(v, "streams")
+    if streams.len() == 0 { x.note = "ffprobe cannot read this file"; x.flags |= DAMAGED; return }
+    let seconds = std.num.parse_f64(word(at(v, "format"), "duration")) ?? 0.0
+    x.millis = (seconds * 1000.0).to_u32()
+    for i in 0..streams.len() {
+        let s = streams.at(i) ?? .Null
+        if word(s, "codec_type") == "video" && x.width == 0 {
+            x.width = number(s, "width", 0).to_u32()
+            x.height = number(s, "height", 0).to_u32()
+            let codec = std.text.upper(word(s, "codec_name"))
+            if codec.len() <= 8 && codec != "" { x.format = codec }
+        } else if word(s, "codec_type") == "audio" {
+            x.rate = (std.num.parse_u64(word(s, "sample_rate")) ?? 0).to_u32()
+            x.channels = std.num.min(number(s, "channels", 0), 255).to_u8()
+        }
+    }
+}

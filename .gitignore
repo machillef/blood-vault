@@ -20,3 +20,4 @@ scratch/
 *.db-wal
 *.db-shm
 .DS_Store
+.blood/

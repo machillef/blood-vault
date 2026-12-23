@@ -1,0 +1,160 @@
+/// Wavefront OBJ, with colours and textures from its MTL files.
+namespace vault
+
+/// Reads one number and moves `i` behind it. Words that are no number give 0.
+priv fn decimal(b: [u8], mut i: u64, end: u64) -> f64 {
+    while i < end && (b[i] == ' ' || b[i] == '\t') { i += 1 }
+    let minus = i < end && b[i] == '-'
+    if i < end && (b[i] == '-' || b[i] == '+') { i += 1 }
+    let (x, by) = (0.0f64, 0.0f64)
+    while i < end && b[i] > ' ' {
+        let c = b[i]
+        if c >= '0' && c <= '9' {
+            if by == 0.0 { x = x * 10.0 + (c - '0').to_f64() } else { x += (c - '0').to_f64() * by; by /= 10.0 }
+        } else if c == '.' && by == 0.0 { by = 0.1 }
+        else if c == 'e' || c == 'E' {
+            i += 1
+            let down = i < end && b[i] == '-'
+            if i < end && (b[i] == '-' || b[i] == '+') { i += 1 }
+            let e: f64 = 0.0
+            while i < end && b[i] >= '0' && b[i] <= '9' {
+                let digit: u8 = b[i] - '0'
+                e = (e * 10.0 + digit.to_f64()).min(400.0)
+                i += 1
+            }
+            x *= std.f64.pow(10.0, if down { 0.0 - e } else { e })
+            continue
+        } else { x = 0.0; by = 1.0e-300 }
+        i += 1
+    }
+    if minus { 0.0 - x } else { x }
+}
+/// A 1-based or negative reference as a 0-based place, or `have` when it is missing or wrong.
+priv fn reference(b: [u8], mut i: u64, end: u64, have: u64) -> u64 {
+    let minus = i < end && b[i] == '-'
+    if minus { i += 1 }
+    let n: u64 = 0
+    while i < end && b[i] >= '0' && b[i] <= '9' { n = std.num.min(n * 10 + (b[i] - '0').to_u64(), 1_000_000_000_000); i += 1 }
+    if n == 0 || n > have { have } else if minus { have - n } else { n - 1 }
+}
+priv fn begins(b: [u8], at: u64, end: u64, word: [u8]) -> bool {
+    at + word.len() < end && b[at..at + word.len()].eq(word) && (b[at + word.len()] == ' ' || b[at + word.len()] == '\t')
+}
+priv fn rest(b: [u8], at: u64, end: u64) -> str { std.text.from_utf8_lossy(b[at..end]).trim().clone() }
+
+pub struct Obj { pub mesh: Mesh, pub vertices: u64, pub groups: u64, pub materials: Vec<str>, pub libraries: Vec<str> }
+
+/// All faces, cut into triangles.
+pub fn obj_read(b: [u8]) -> Obj fails { Broken } {
+    let out = Obj { mesh: Mesh.new(), vertices: 0, groups: 0, materials: [], libraries: [] }
+    let v: Vec<f32> = []
+    let vt: Vec<f32> = []
+    let vn: Vec<f32> = []
+    let (material, from, fresh) = (0u64, 0u64, true)
+    let known: Map<str, u64> = Map.new()
+    let face: Vec<(u64, u64, u64)> = []
+    let (next, lost) = (0u64, false)
+    while next < b.len() {
+        let at = next
+        let end = std.bytes.find_byte(b, at, b.len(), '\n')
+        next = end + 1
+        while at < end && (b[at] == ' ' || b[at] == '\t') { at += 1 }
+        if at + 2 > end { continue }
+        if begins(b, at, end, b"v") { at += 2; for _ in 0..3 { v.push(decimal(b, mut at, end).to_f32()) } }
+        else if begins(b, at, end, b"vt") { at += 3; for _ in 0..2 { vt.push(decimal(b, mut at, end).to_f32()) } }
+        else if begins(b, at, end, b"vn") { at += 3; for _ in 0..3 { vn.push(decimal(b, mut at, end).to_f32()) } }
+        else if begins(b, at, end, b"f") {
+            at += 2
+            face.clear()
+            while at < end {
+                while at < end && b[at] <= ' ' { at += 1 }
+                if at >= end { break }
+                let (n, nt, nn) = (v.len() / 3, vt.len() / 2, vn.len() / 3)
+                let (p, t, q) = (reference(b, mut at, end, n), nt, nn)
+                if at < end && b[at] == '/' { at += 1; t = reference(b, mut at, end, nt) }
+                if at < end && b[at] == '/' { at += 1; q = reference(b, mut at, end, nn) }
+                if p >= n { lost = true } else { face.push((p, t, q)) }
+                while at < end && b[at] > ' ' { at += 1 }
+            }
+            if face.len() < 3 { continue }
+            if fresh { out.groups += 1; fresh = false }
+            let first = out.mesh.at.len() / LANES
+            if first >> 31 != 0 { fail Broken { says: "the model is too large to draw" } }
+            for c in face {
+                let normal: (f64, f64, f64) = (0.0, 0.0, 0.0)
+                if c.2 < vn.len() / 3 { normal = (vn[c.2 * 3].to_f64(), vn[c.2 * 3 + 1].to_f64(), vn[c.2 * 3 + 2].to_f64()) }
+                let (s, u) = if c.1 < vt.len() / 2 { (vt[c.1 * 2], 1.0f32 - vt[c.1 * 2 + 1]) } else { (0.0f32, 0.0f32) }
+                out.mesh.push((v[c.0 * 3].to_f64(), v[c.0 * 3 + 1].to_f64(), v[c.0 * 3 + 2].to_f64()), normal, s, u)
+            }
+            for k in 2..face.len() { for q in [first, first + k - 1, first + k] { out.mesh.tri.push(q.to_u32()) } }
+        }
+        else if begins(b, at, end, b"o") || begins(b, at, end, b"g") { fresh = true }
+        else if begins(b, at, end, b"mtllib") { out.libraries.push(rest(b, at + 7, end)) }
+        else if begins(b, at, end, b"usemtl") {
+            let name = rest(b, at + 7, end)
+            let done = out.mesh.tri.len() / 3
+            if done > from { out.mesh.parts.push(Part { from, to: done, material }); from = done }
+            if known.lookup(name) is .Some(m) { material = m } else {
+                // 0 is for faces before the first usemtl.
+                out.materials.push(name.clone())
+                material = out.materials.len()
+                known.insert(name, material)
+            }
+        }
+    }
+    let done = out.mesh.tri.len() / 3
+    if done > from { out.mesh.parts.push(Part { from, to: done, material }) }
+    out.vertices = v.len() / 3
+    if out.vertices == 0 || (lost && done == 0) { fail Broken { says: "this file has no usable OBJ geometry" } }
+    out
+}
+
+/// A file named by a model, if it lies in the indexed root.
+priv fn beside(path: str, name: str, root: str, most: u64, mut l: Load) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+    let to = std.path.join(std.path.parent(path) ?? "/", name.replace("\\", "/"))
+    l.name(to)
+    let real = std.sys.Fs.resolve(to) catch { std.sys.IoError { .. } => return .None }
+    if !inside(real, root) { return .None }
+    let bytes = std.sys.Fs.read_regular_bounded(real, std.num.min(most, l.left)) catch { _ => return .None }
+    l.left -= std.num.min(bytes.len(), l.left)
+    .Some(move bytes)
+}
+
+/// How many textures the MTL files name. With `art` it also loads colours and pictures.
+pub fn Obj.dress(mut o: Obj, path: str, root: str, art: bool, mut l: Load) -> u64 needs { std.sys.Fs } {
+    let textures: Set<str> = Set.new()
+    o.mesh.materials = [Material {} for _ in 0..o.materials.len() + 1]
+    for name in o.libraries {
+        let .Some(bytes) = beside(path, name, root, 16777216, mut l) else { continue }
+        let b = bytes.view_of()
+        let (next, now) = (0u64, 0u64)
+        while next < b.len() {
+            let at = next
+            let end = std.bytes.find_byte(b, at, b.len(), '\n')
+            next = end + 1
+            while at < end && b[at] <= ' ' { at += 1 }
+            if begins(b, at, end, b"newmtl") {
+                let want = rest(b, at + 7, end)
+                now = 0
+                for i in 0..o.materials.len() { if o.materials[i] == want { now = i + 1 } }
+            } else if begins(b, at, end, b"Kd") && now > 0 {
+                at += 3
+                for k in 0..3 { o.mesh.materials[now].color[k] = linear(decimal(b, mut at, end).clamp(0.0, 1.0)).to_f32() }
+            } else if begins(b, at, end, b"map_Kd") {
+                // Options such as -s come first, the file name last.
+                let line = rest(b, at + 7, end)
+                let file = if line.starts_with("-") { line[(line.rfind(" ") ?? 0) + 1..].clone() } else { line }
+                textures.insert(file.clone())
+                if !art || now == 0 { continue }
+                let place = l.arts.lookup(file)
+                if place is .None { if beside(path, file, root, 268435456, mut l) is .Some(raw) {
+                    let got: Option<u64> = try { l.keep(mut o.mesh, file, shrink(decode_picture(raw.view_of(), 1024)?, 1024)?)? }
+                    place = got
+                } }
+                if place is .Some(k) { o.mesh.materials[now].art = .Some(k); o.mesh.materials[now].color = [1.0, 1.0, 1.0, 1.0] }
+            }
+        }
+    }
+    textures.len()
+}
+pub fn linear(v: f64) -> f64 { if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).pow(2.4) } }

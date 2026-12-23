@@ -1,0 +1,203 @@
+/// A small software renderer: one model from the front, the right and above, with soft shading, a
+/// contact shadow and no GPU.
+namespace vault
+
+const YAW: f64 = 35.0
+const PITCH: f64 = 22.0
+/// Around a point, for soft shade in corners: x and y of one of two opposite places.
+const RING: [f32; 12] = [1.0, 0.0, 0.5, 0.87, -0.5, 0.87, 1.7, 1.0, 0.0, 2.0, -1.7, 1.0]
+
+priv fn smooth(a: f32, b: f32, x: f32) -> f32 { let t = ((x - a) / (b - a)).clamp(0.0f32, 1.0f32); t * t * (3.0f32 - 2.0f32 * t) }
+
+pub fn draw_mesh(m: Mesh, side: u32, turn: f64) -> image.Image fails { Broken } {
+    let ss: u64 = if side <= 256 { 3 } else if side <= 1024 { 2 } else { 1 }
+    let w = side.to_u64() * ss
+    let wide = w.to_f32()
+    let deg = 3.14159265358979 / 180.0
+    let (sa, ca) = (((YAW - turn) * deg).sin().to_f32(), ((YAW - turn) * deg).cos().to_f32())
+    let (sb, cb) = ((PITCH * deg).sin().to_f32(), (PITCH * deg).cos().to_f32())
+    let .Some(box) = m.bounds() else { fail Broken { says: "the model has no triangles to draw" } }
+    let n = m.at.len() / LANES
+    // Corners as the camera sees them: x to the right, y up, z towards it. Then the normal.
+    let v: Vec<f32> = Vec.with_capacity(n * 6)
+    let mid = [(box.0[0] + box.1[0]) * 0.5f32, (box.0[1] + box.1[1]) * 0.5f32, (box.0[2] + box.1[2]) * 0.5f32]
+    for i in 0..n {
+        let o = i * LANES
+        for k in 0..2 {
+            let (x, y, z) = if k == 0 { (m.at[o] - mid[0], m.at[o + 1] - mid[1], m.at[o + 2] - mid[2]) } else { (m.at[o + 3], m.at[o + 4], m.at[o + 5]) }
+            let (x1, z1) = (x * ca - z * sa, x * sa + z * ca)
+            v.push(x1); v.push(y * cb - z1 * sb); v.push(y * sb + z1 * cb)
+        }
+    }
+    let (lx, ly, hx, hy) = (std.f32.INFINITY, std.f32.INFINITY, -std.f32.INFINITY, -std.f32.INFINITY)
+    for id in m.tri {
+        let o = id.to_u64() * 6
+        lx = lx.min(v[o]); hx = hx.max(v[o]); ly = ly.min(v[o + 1]); hy = hy.max(v[o + 1])
+    }
+    let scale = wide * 0.8f32 / (hx - lx).max(hy - ly).max(1.0e-20f32)
+    if !scale.is_finite() || !(lx + ly).is_finite() { fail Broken { says: "the model's size makes no sense" } }
+    let (cx, cy) = ((lx + hx) * 0.5f32, (ly + hy) * 0.5f32)
+    for i in 0..n {
+        let o = i * 6
+        v[o] = (v[o] - cx) * scale + wide * 0.5f32
+        v[o + 1] = wide * 0.5f32 - (v[o + 1] - cy) * scale
+        v[o + 2] = v[o + 2] * scale
+    }
+
+    let light: Vec<f32> = [linear(i.to_f64() / 255.0).to_f32() for i in 0..256]
+    let depth: Vec<f32> = Vec.filled(w * w, -std.f32.INFINITY)
+    let color: Vec<f32> = Vec.filled(w * w * 3, 0.0f32)
+    // The ground: a quiet gradient, and a shadow where the model stands on it.
+    let floor = (box.0[1] - mid[1])
+    let (rx, rz) = ((box.1[0] - box.0[0]) * 0.5f32, (box.1[2] - box.0[2]) * 0.5f32)
+    let soft = rx.max(rz).max(1.0e-20f32) * 0.16f32
+    for y in 0..w {
+        let g = y.to_f32() / wide
+        for x in 0..w {
+            let sx = (x.to_f32() + 0.5f32 - wide * 0.5f32) / scale + cx
+            let sy = (wide * 0.5f32 - y.to_f32() - 0.5f32) / scale + cy
+            let z1 = (floor * cb - sy) / sb
+            let d = std.f32.hypot((sx * ca + z1 * sa) / (rx + soft), (z1 * ca - sx * sa) / (rz + soft))
+            let shade = 1.0f32 - 0.62f32 * (1.0f32 - smooth(0.35f32, 1.25f32, d))
+            let o = (y * w + x) * 3
+            color[o] = (0.052f32 - 0.026f32 * g) * shade
+            color[o + 1] = (0.062f32 - 0.031f32 * g) * shade
+            color[o + 2] = (0.078f32 - 0.038f32 * g) * shade
+        }
+    }
+    // Glass comes last, the farthest first. (depth, triangle, material)
+    let glass: Vec<(i64, u64, u64)> = []
+    for part in m.parts {
+        let id = std.num.min(part.material, m.materials.len() - 1)
+        for t in part.from..part.to {
+            if !m.materials[id].glass { triangle(m, v, t, m.materials[id], light, w, mut depth, mut color); continue }
+            let z: f32 = 0.0
+            for k in 0..3 { z += v[m.tri[t * 3 + k].to_u64() * 6 + 2] }
+            if z.is_finite() { glass.push(((z * 16.0f32).to_i64(), t, id)) }
+        }
+    }
+    glass.sort()
+    for g in glass { triangle(m, v, g.1, m.materials[g.2], light, w, mut depth, mut color) }
+    // Corners that nearer surfaces surround get less light.
+    let out = image.Image { w: side, h: side, pixels: Vec.filled(side.to_u64() * side.to_u64() * 4, 255u8) }
+    let reach = wide * 0.012f32
+    let far = wide * 0.09f32
+    let edge = w.to_i64()
+    let by = 1.0f32 / (ss * ss).to_f32()
+    for y in 0..side.to_u64() {
+        for x in 0..side.to_u64() {
+            let sum: [f32; 3] = [0.0; 3]
+            for j in 0..ss { for i in 0..ss {
+                let (px, py) = (x * ss + i, y * ss + j)
+                let o = py * w + px
+                let z = depth[o]
+                let open: f32 = 1.0
+                if z > -std.f32.INFINITY {
+                    let hidden: f32 = 0.0
+                    for k in 0..6 {
+                        let (dx, dy) = ((RING[k * 2] * reach).to_i64(), (RING[k * 2 + 1] * reach).to_i64())
+                        let (cx, cy) = (px.to_i64(), py.to_i64())
+                        if cx < dx.abs() || cy < dy || cx + dx.abs() >= edge || cy + dy >= edge { continue }
+                        // Two opposite places on a flat face lie as high as the point itself on average, however steep it is.
+                        let dz = (depth[((cy + dy) * edge + cx + dx).to_u64()] + depth[((cy - dy) * edge + cx - dx).to_u64()]) * 0.5f32 - z
+                        if dz > 0.0f32 && dz < far { hidden += smooth(0.0f32, reach * 0.6f32, dz) * (1.0f32 - dz / far) }
+                    }
+                    open = 1.0f32 - 0.6f32 * hidden / 6.0f32
+                }
+                for c in 0..3 { sum[c] += color[o * 3 + c] * open }
+            } }
+            let o = (y * side.to_u64() + x) * 4
+            for c in 0..3 { out.pixels[o + c] = shown(sum[c] * by) }
+        }
+    }
+    out
+}
+
+/// Linear light as a screen value, with the brightest part rolled off.
+priv fn shown(x: f32) -> u8 {
+    let v = if x > 0.7f32 { 0.7f32 + 0.3f32 * (1.0f32 - 1.0f32 / (1.0f32 + (x - 0.7f32) / 0.3f32)) } else { x }
+    let e = if v <= 0.0031308f32 { v * 12.92f32 } else { 1.055f32 * v.pow(1.0f32 / 2.4f32) - 0.055f32 }
+    (e * 255.0f32 + 0.5f32).clamp(0.0f32, 255.0f32).to_u8()
+}
+
+priv fn wrap(x: f32, n: u32) -> (u64, u64, f32) {
+    let f = (x - x.floor()) * n.to_f32() - 0.5f32
+    let i = f.floor()
+    let a = if i < 0.0f32 { n.to_u64() - 1 } else { std.num.min(i.to_u64(), n.to_u64() - 1) }
+    (a, if a + 1 < n.to_u64() { a + 1 } else { 0 }, f - i)
+}
+/// Colour and alpha of a texture between its pixels.
+priv fn sample(img: image.Image, u: f32, v: f32, light: [f32]) -> [f32; 4] {
+    if !u.is_finite() || !v.is_finite() { return [1.0; 4] }
+    let (x0, x1, fx) = wrap(u, img.w)
+    let (y0, y1, fy) = wrap(v, img.h)
+    let w = img.w.to_u64()
+    let out: [f32; 4] = [0.0; 4]
+    let at = [(y0 * w + x0) * 4, (y0 * w + x1) * 4, (y1 * w + x0) * 4, (y1 * w + x1) * 4]
+    let by = [(1.0f32 - fx) * (1.0f32 - fy), fx * (1.0f32 - fy), (1.0f32 - fx) * fy, fx * fy]
+    for k in 0..4 {
+        for c in 0..3 { out[c] += light[img.pixels[at[k] + c].to_u64()] * by[k] }
+        out[3] += img.pixels[at[k] + 3].to_f32() / 255.0f32 * by[k]
+    }
+    out
+}
+
+priv fn triangle(m: Mesh, v: [f32], t: u64, mat: Material, light: [f32], w: u64, mut depth: [f32], mut color: [f32]) {
+    let (ia, ib, ic) = (m.tri[t * 3].to_u64(), m.tri[t * 3 + 1].to_u64(), m.tri[t * 3 + 2].to_u64())
+    let (a, b, c) = (ia * 6, ib * 6, ic * 6)
+    let (ax, ay, bx, by, cx, cy) = (v[a], v[a + 1], v[b], v[b + 1], v[c], v[c + 1])
+    let area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+    if !(area.abs() > 1.0e-9f32) { return }
+    let most = w.to_f32()
+    let x0 = ax.min(bx).min(cx).floor().clamp(0.0f32, most).to_u64()
+    let x1 = (ax.max(bx).max(cx) + 1.0f32).clamp(0.0f32, most).to_u64()
+    let y0 = ay.min(by).min(cy).floor().clamp(0.0f32, most).to_u64()
+    let y1 = (ay.max(by).max(cy) + 1.0f32).clamp(0.0f32, most).to_u64()
+    let inv = 1.0f32 / area
+    let given = v[a + 3] != 0.0f32 || v[a + 4] != 0.0f32 || v[a + 5] != 0.0f32
+    // The flat normal, for models without their own. Screen y runs down.
+    let (e1, e2) = ((bx - ax, ay - by, v[b + 2] - v[a + 2]), (cx - ax, ay - cy, v[c + 2] - v[a + 2]))
+    let flat = (e1.1 * e2.2 - e1.2 * e2.1, e1.2 * e2.0 - e1.0 * e2.2, e1.0 * e2.1 - e1.1 * e2.0)
+    // Both sides of a surface are drawn, the back lit as if it were the front. The triangle decides which side
+    // it shows, since a smooth normal leans away near an outline while its face does not.
+    let agree = flat.0 * (v[a + 3] + v[b + 3] + v[c + 3]) + flat.1 * (v[a + 4] + v[b + 4] + v[c + 4]) + flat.2 * (v[a + 5] + v[b + 5] + v[c + 5])
+    let back = (flat.2 < 0.0f32) != (agree < 0.0f32)
+    for y in y0..y1 {
+        let py = y.to_f32() + 0.5f32
+        for x in x0..x1 {
+            let px = x.to_f32() + 0.5f32
+            let kb = ((px - ax) * (cy - ay) - (py - ay) * (cx - ax)) * inv
+            let kc = ((bx - ax) * (py - ay) - (by - ay) * (px - ax)) * inv
+            let ka = 1.0f32 - kb - kc
+            if ka < 0.0f32 || kb < 0.0f32 || kc < 0.0f32 { continue }
+            let z = v[a + 2] * ka + v[b + 2] * kb + v[c + 2] * kc
+            let o = y * w + x
+            if z <= depth[o] { continue }
+            let base = mat.color
+            if mat.art is .Some(k) {
+                let img = m.arts[k]
+                let (ua, ub, uc) = (ia * LANES + 6, ib * LANES + 6, ic * LANES + 6)
+                let s = sample(img, m.at[ua] * ka + m.at[ub] * kb + m.at[uc] * kc, m.at[ua + 1] * ka + m.at[ub + 1] * kb + m.at[uc + 1] * kc, light)
+                for k in 0..4 { base[k] *= s[k] }
+            }
+            if base[3] < mat.cutoff { continue }
+            let (nx, ny, nz) = if given { (v[a + 3] * ka + v[b + 3] * kb + v[c + 3] * kc, v[a + 4] * ka + v[b + 4] * kb + v[c + 4] * kc, v[a + 5] * ka + v[b + 5] * kb + v[c + 5] * kc) } else { flat }
+            let l = (nx * nx + ny * ny + nz * nz).sqrt().max(1.0e-20f32)
+            let s = if back { -1.0f32 / l } else { 1.0f32 / l }
+            nx *= s; ny *= s; nz = (nz * s).max(0.0f32)
+            let key = (nx * -0.42f32 + ny * 0.70f32 + nz * 0.577f32).max(0.0f32)
+            let side = (nx * 0.88f32 + ny * 0.1f32 + nz * 0.46f32).max(0.0f32)
+            let up = ny * 0.5f32 + 0.5f32
+            let rim = (1.0f32 - nz) * (1.0f32 - nz) * (1.0f32 - nz) * 0.22f32
+            let half = (nx * -0.236f32 + ny * 0.394f32 + nz * 0.888f32).max(0.0f32)
+            let shine = half * half
+            shine = shine * shine
+            shine = shine * shine
+            shine = shine * shine * shine * 0.07f32
+            let lit = [0.17f32 + 0.20f32 * up + 0.95f32 * key + 0.16f32 * side + rim, 0.18f32 + 0.22f32 * up + 0.91f32 * key + 0.18f32 * side + rim, 0.21f32 + 0.26f32 * up + 0.84f32 * key + 0.22f32 * side + rim]
+            let alpha = if mat.glass { base[3] } else { 1.0f32 }
+            for k in 0..3 { color[o * 3 + k] = color[o * 3 + k] * (1.0f32 - alpha) + (base[k] * lit[k] + shine) * alpha }
+            if !mat.glass { depth[o] = z }
+        }
+    }
+}

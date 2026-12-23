@@ -1,0 +1,194 @@
+/// The one description of every command. The CLI help, the MCP schemas and the argument checks all
+/// come from it, so the two ways in cannot drift apart.
+namespace vault
+
+/// `kind` is text, words, number, bytes or flag. `!` marks a required argument, `*` the one that comes
+/// without its name on the command line.
+pub struct Arg { pub name: str, pub kind: str, pub says: str, pub must: bool, pub bare: bool }
+pub struct Tool { pub name: str, pub says: str, pub args: Vec<Arg>, pub reads: bool }
+
+/// A command starts at the margin. Its arguments follow, indented: name, kind, text. `@filters` stands
+/// for the filters that search, contact-sheet and duplicates share. `~` marks a command that writes to the vault.
+const TOOLS: str = """
+~scan: Add folders to the vault and index them, or change how a folder is read. Indexed folders are only ever read. Start here.
+  roots words* Folders to add. Without any, all known folders are refreshed.
+  ignore words Extra patterns to leave out, in .gitignore syntax, such as 'cache/' or '*.tmp'.
+  hidden flag Also index hidden files and folders.
+  all flag Also index what .gitignore leaves out. Useful when big assets are not in git.
+  follow flag Follow symbolic links that lead out of the folder. Without it they are skipped.
+  build flag Also index build output such as object files.
+  forget flag Take the given folders out of the vault. Their files stay as they are, and so do their tags.
+~refresh: Bring the index up to date. Only new and changed files are opened, so this is quick. A timer can run it.
+search: Find assets by words and filters. Words match paths, animation clip names and tags. All must match, in any order. Typing mistakes are forgiven when nothing matches exactly. Without words, the filters alone decide.
+  query text* Words to find, such as 'helmet rusty'.
+  @filters
+  sort text relevance, path, size, newest, triangles, pixels or seconds. Largest and newest come first. Defaults to relevance.
+  limit number How many to return, up to 1000. Defaults to 20.
+  offset number How many to skip.
+inspect: Everything known about one asset: size, format, dimensions, mesh numbers, bounds, clip names, sound length, hash, copies and tags. A file that changed since the last refresh is read again.
+  path text!* Path of the asset. A unique ending such as 'props/crate.glb' is enough.
+preview: Make a PNG picture of one asset: images scaled, 3D models drawn from the front and above, sounds as a wave, text as its first lines. Works without a GPU. Pictures are cached.
+  path text!* Path of the asset, or a unique ending of it.
+  size number Longest side in pixels, 32 to 2048. Defaults to 512.
+  turn number 3D models: degrees to turn the model. Defaults to 0.
+  out text Also save the picture here. Not inside an indexed folder.
+contact-sheet: Make one PNG with many numbered and labelled pictures, to look over dozens of assets at once. Takes the same words and filters as search.
+  query text* Words to find.
+  @filters
+  sort text Same as in search.
+  limit number Pictures on the sheet, up to 120. Defaults to 30.
+  offset number How many matches to skip, for the next sheet.
+  columns number Pictures in a row. Chosen to fit without it.
+  cell number Size of one picture in pixels, 64 to 512. Defaults to 220.
+  title text Text at the top. Defaults to the search.
+  out text Also save the sheet here. Not inside an indexed folder.
+duplicates: Exact copies by content hash, the most wasteful first. Links to the same file do not count.
+  query text* Only groups with a match for these words.
+  @filters
+  limit number How many groups to return. Defaults to 20.
+~tag: Add or remove tags. They are kept in the vault, never in the files.
+  paths words!* Assets to tag. Unique endings are enough.
+  add words Tags to add.
+  remove words Tags to remove.
+stats: What the vault holds: folders, number and size of each kind, copies, damaged files, all tags, and when it was last refreshed.
+"""
+
+const FILTERS: str = """
+@filters:
+  kind words Only these kinds: image, model, audio, video, shader, code, doc, data, font, archive, other.
+  ext words Only these extensions, such as png,glb.
+  under text Only inside this folder.
+  tags words Only assets that have all these tags.
+  min_width number Pixels.
+  max_width number Pixels.
+  min_height number Pixels.
+  max_height number Pixels.
+  min_triangles number For 3D models.
+  max_triangles number For 3D models.
+  min_size bytes File size, in bytes or such as 10MB.
+  max_size bytes File size.
+  min_seconds number Length of sounds and videos.
+  max_seconds number Length of sounds and videos.
+  within text Changed in this time, such as 90m, 12h, 7d or 4w.
+  animated flag Only models with animation clips.
+  duplicates flag Only files that have an exact copy.
+  damaged flag Only files that could not be read properly.
+"""
+
+priv fn parse_tools(table: str, filters: [Arg]) -> Vec<Tool> {
+    let out: Vec<Tool> = []
+    for raw in std.text.lines(table) {
+        let line = raw.clone()
+        if line == "" { continue }
+        if !line.starts_with("  ") {
+            let colon = line.find(":") ?? 0
+            let writes = line.starts_with("~")
+            let from: u64 = if writes { 1 } else { 0 }
+            out.push(Tool { name: line[from..colon].clone(), says: line[std.num.min(colon + 2, line.len())..].clone(), args: [], reads: !writes })
+            continue
+        }
+        let last = out.len() - 1
+        let body = line[2..].clone()
+        if body == "@filters" { for f in filters { out[last].args.push(f.clone()) }; continue }
+        let one = body.find(" ") ?? 0
+        let rest = body[one + 1..].clone()
+        let two = rest.find(" ") ?? 0
+        let kind = rest[..two].clone()
+        out[last].args.push(Arg { name: body[..one].clone(), kind: kind.replace("!", "").replace("*", ""), says: rest[two + 1..].clone(), must: kind.contains("!"), bare: kind.contains("*") })
+    }
+    out
+}
+pub fn tools() -> Vec<Tool> {
+    let shared = parse_tools(FILTERS, [])
+    parse_tools(TOOLS, shared[0].args)
+}
+pub fn tool(name: str) -> Tool fails { Fault } {
+    for t in move tools() { if t.name == name { return t } }
+    fail Fault { code: "bad_command", says: "there is no command \"$name\"", hint: "Commands: ${std.text.join([t.name.clone() for t in tools()], ", ")}." }
+}
+
+/// The JSON schema of a command's arguments.
+pub fn schema(t: Tool) -> std.json.Value {
+    let props = std.json.object()
+    for a in t.args {
+        let o = std.json.object()
+        match a.kind {
+            "words" => {
+                let each = std.json.object()
+                each.push("type", text("string"))
+                o.push("type", text("array"))
+                o.push("items", each.finish())
+            }
+            "number" => o.push("type", text("number")),
+            "bytes" => o.push("type", words(["integer", "string"])),
+            "flag" => o.push("type", text("boolean")),
+            _ => o.push("type", text("string")),
+        }
+        o.push("description", text(a.says))
+        props.push(a.name, o.finish())
+    }
+    let o = std.json.object()
+    o.push("type", text("object"))
+    o.push("properties", props.finish())
+    let must: Vec<str> = []
+    for a in t.args { if a.must { must.push(a.name.clone()) } }
+    o.push("required", words(must))
+    o.push("additionalProperties", flag(false))
+    o.finish()
+}
+
+/// Refuses arguments that nobody reads or that have the wrong shape.
+pub fn fits(t: Tool, v: std.json.Value) fails { Fault } {
+    let .Object { keys, .. } = v else { fail Fault { code: "bad_argument", says: "${t.name} takes an object of arguments" } }
+    for i in 0..keys.len() {
+        let known = for a in t.args { if a.name == keys.get(i) { break true } } else { false }
+        if !known { fail unknown(t, keys.get(i)) }
+    }
+    for a in t.args {
+        let x = at(v, a.name)
+        if x.is_null() {
+            if a.must { fail Fault { code: "bad_argument", says: "${t.name} needs \"${a.name}\"", hint: a.says.clone() } }
+            continue
+        }
+        let good = match a.kind {
+            "words" => x.is_array() && (for i in 0..x.len() { if !(x.at(i) ?? .Null).is_str() { break false } } else { true }),
+            "number" => x.is_number() && (x.as_f64() ?? -1.0) >= 0.0 || a.name == "turn" && x.is_number(),
+            "bytes" => size_of_text(x) is .Some(_),
+            "flag" => x.is_bool(),
+            _ => x.is_str(),
+        }
+        if !good {
+            let want = match a.kind { "words" => "a list of texts", "number" => "a number, not below 0", "bytes" => "a size such as 1500 or 10MB", "flag" => "true or false", _ => "text" }
+            fail Fault { code: "bad_argument", says: "\"${a.name}\" must be $want, not ${x.encode()}", hint: a.says.clone() }
+        }
+    }
+}
+pub fn unknown(t: Tool, name: str) -> Fault {
+    Fault { code: "bad_argument", says: "${t.name} has no argument \"$name\"", hint: if t.args.len() == 0 { "It takes none." } else { "Arguments: ${std.text.join([a.name.clone() for a in t.args], ", ")}." } }
+}
+
+/// 10MB, 1.5 GB or a plain number of bytes.
+pub fn size_of_text(v: std.json.Value) -> Option<u64> {
+    if v.is_number() { return v.as_u64() }
+    let s = std.text.lower(v.as_str() ?? "").replace(" ", "")
+    let i: u64 = 0
+    while i < s.len() && ((s.byte(i) >= '0' && s.byte(i) <= '9') || s.byte(i) == '.') { i += 1 }
+    let n = std.num.parse_f64(s[..i]) catch { std.Malformed { .. } => return .None }
+    let by: f64 = match s[i..].clone() { "" | "b" => 1.0, "k" | "kb" => 1024.0, "m" | "mb" => 1048576.0, "g" | "gb" => 1073741824.0, _ => return .None }
+    .Some((n * by).to_u64())
+}
+
+/// Help for one command, as the CLI prints it.
+pub fn help(t: Tool) -> str {
+    let bare = for a in t.args { if a.bare { break if a.must { " ${std.text.upper(a.name)}" } else { " [${std.text.upper(a.name)}]" } } } else { "" }
+    let out = "blood-vault ${t.name}$bare${if t.args.len() > 0 { " [--argument value ...]" } else { "" }}\n\n${t.says}\n"
+    if t.args.len() > 0 { out.push("\n") }
+    for a in t.args {
+        let head = if a.bare { "  ${std.text.upper(a.name)}" } else { "  --${dashed(a.name)}${match a.kind { "words" => " a,b", "number" => " N", "bytes" => " SIZE", "flag" => "", _ => " TEXT" }}" }
+        out.push(head)
+        for _ in head.len()..24 { out.push(" ") }
+        out.push(" ${a.says}\n")
+    }
+    out
+}
+pub fn dashed(s: str) -> str { s.replace("_", "-") }

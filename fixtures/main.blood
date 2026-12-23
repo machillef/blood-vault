@@ -1,0 +1,624 @@
+/// Makes the test assets. Everything is computed here, so the repository holds no asset files and
+/// owes nobody a licence. `fixtures DIR` writes the showcase set, `fixtures DIR N` also N small files
+/// of all kinds for measuring.
+namespace fixtures
+
+pub struct Shape { pub at: Vec<f32>, pub normal: Vec<f32>, pub uv: Vec<f32>, pub tri: Vec<u32> }
+
+fn Shape.new() -> Shape { Shape { at: [], normal: [], uv: [], tri: [] } }
+fn Shape.corner(mut s: Shape, p: [f64; 3], n: [f64; 3], u: f64, v: f64) {
+    let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).max(1.0e-12).sqrt()
+    for k in 0..3 { s.at.push(p[k].to_f32()); s.normal.push((n[k] / l).to_f32()) }
+    s.uv.push(u.to_f32())
+    s.uv.push(v.to_f32())
+}
+/// Joins the last (rows + 1) x (columns + 1) corners into a surface.
+fn Shape.weave(mut s: Shape, rows: u32, columns: u32) {
+    let first = (s.at.len() / 3).to_u32() - (rows + 1) * (columns + 1)
+    for r in 0..rows { for c in 0..columns {
+        let a = first + r * (columns + 1) + c
+        let b = a + columns + 1
+        for i in [a, b, a + 1, a + 1, b, b + 1] { s.tri.push(i) }
+    } }
+}
+fn Shape.join(mut s: Shape, o: Shape, x: f64, y: f64, z: f64) {
+    let first = (s.at.len() / 3).to_u32()
+    let by = [x.to_f32(), y.to_f32(), z.to_f32()]
+    for i in 0..o.at.len() { s.at.push(o.at[i] + by[i % 3]); s.normal.push(o.normal[i]) }
+    for u in o.uv { s.uv.push(u) }
+    for t in o.tri { s.tri.push(first + t) }
+}
+
+const TAU: f64 = 6.283185307179586
+
+/// A box with its middle at the origin and one texture on every side.
+pub fn cuboid(w: f64, h: f64, d: f64) -> Shape {
+    let s = Shape.new()
+    let half = [w / 2.0, h / 2.0, d / 2.0]
+    for side in 0..6 {
+        let axis = side / 2
+        let sign = if side % 2 == 0 { 1.0 } else { -1.0 }
+        let (ua, va) = ((axis + 1) % 3, (axis + 2) % 3)
+        for r in 0..2 { for c in 0..2 {
+            let (p, n) = ([0.0f64; 3], [0.0f64; 3])
+            p[axis] = sign * half[axis]
+            n[axis] = sign
+            p[ua] = (c.to_f64() * 2.0 - 1.0) * half[ua] * sign
+            p[va] = (r.to_f64() * 2.0 - 1.0) * half[va]
+            s.corner(p, n, c.to_f64(), r.to_f64())
+        } }
+        s.weave(1, 1)
+    }
+    s
+}
+/// A profile of (radius, height) points turned around the y axis.
+pub fn lathe(profile: [(f64, f64)], around: u64, repeat: f64) -> Shape {
+    let s = Shape.new()
+    let n = profile.len()
+    for i in 0..n {
+        let (a, b) = (profile[if i > 0 { i - 1 } else { 0 }], profile[std.num.min(i + 1, n - 1)])
+        let (dr, dy) = (b.0 - a.0, b.1 - a.1)
+        for c in 0..=around {
+            let t = c.to_f64() / around.to_f64()
+            let (sn, cs) = ((t * TAU).sin(), (t * TAU).cos())
+            s.corner([profile[i].0 * cs, profile[i].1, profile[i].0 * sn], [dy * cs, 0.0 - dr, dy * sn], t * repeat, i.to_f64() / (n - 1).to_f64())
+        }
+    }
+    s.weave((n - 1).to_u32(), around.to_u32())
+    s
+}
+/// A tube along the torus knot with `p` and `q` turns.
+pub fn knot(p: f64, q: f64, tube: f64, long: u64, around: u64) -> Shape {
+    let s = Shape.new()
+    for i in 0..=long {
+        let t = i.to_f64() / long.to_f64() * TAU
+        let a = knot_at(p, q, t)
+        let b = knot_at(p, q, t + 0.01)
+        let f = [b[0] - a[0], b[1] - a[1], b[2] - a[2]]
+        let up = [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+        let side = unit(cross(f, up))
+        let top = unit(cross(side, f))
+        for c in 0..=around {
+            let w = c.to_f64() / around.to_f64() * TAU
+            let n = [side[0] * w.cos() + top[0] * w.sin(), side[1] * w.cos() + top[1] * w.sin(), side[2] * w.cos() + top[2] * w.sin()]
+            s.corner([a[0] + n[0] * tube, a[1] + n[1] * tube, a[2] + n[2] * tube], n, i.to_f64() / 24.0, c.to_f64() / around.to_f64())
+        }
+    }
+    s.weave(long.to_u32(), around.to_u32())
+    s
+}
+fn knot_at(p: f64, q: f64, t: f64) -> [f64; 3] {
+    let r = 1.0 + 0.42 * (q * t).cos()
+    [r * (p * t).cos(), r * (p * t).sin(), 0.42 * (q * t).sin()]
+}
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] { [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]] }
+fn unit(a: [f64; 3]) -> [f64; 3] {
+    let l = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).max(1.0e-12).sqrt()
+    [a[0] / l, a[1] / l, a[2] / l]
+}
+/// A ball whose radius follows noise. Flat facets make it a rock.
+pub fn rock(seed: u64, rough: f64, rings: u64) -> Shape {
+    let ball = Shape.new()
+    for r in 0..=rings {
+        let v = r.to_f64() / rings.to_f64()
+        for c in 0..=rings * 2 {
+            let u = (c % (rings * 2)).to_f64() / (rings * 2).to_f64()
+            let d = [(v * TAU / 2.0).sin() * (u * TAU).cos(), (v * TAU / 2.0).cos(), (v * TAU / 2.0).sin() * (u * TAU).sin()]
+            let k = 1.0 + rough * (cloud(d[0] * 2.0 + 9.0, d[1] * 2.0 + d[2] * 1.7 + 9.0, seed) - 0.5) * 2.0
+            ball.corner([d[0] * k, d[1] * k * 0.72, d[2] * k], d, u * 2.0, v)
+        }
+    }
+    ball.weave(rings.to_u32(), (rings * 2).to_u32())
+    // Every triangle gets its own corners and the normal of its plane.
+    let s = Shape.new()
+    for t in 0..ball.tri.len() / 3 {
+        let p: [[f64; 3]; 3] = [[0.0; 3]; 3]
+        for k in 0..3 { for x in 0..3 { p[k][x] = ball.at[ball.tri[t * 3 + k].to_u64() * 3 + x].to_f64() } }
+        let n = cross([p[2][0] - p[0][0], p[2][1] - p[0][1], p[2][2] - p[0][2]], [p[1][0] - p[0][0], p[1][1] - p[0][1], p[1][2] - p[0][2]])
+        if n[0] * n[0] + n[1] * n[1] + n[2] * n[2] < 1.0e-14 { continue }
+        for k in 0..3 {
+            let i = ball.tri[t * 3 + k].to_u64()
+            s.corner(p[k], n, ball.uv[i * 2].to_f64(), ball.uv[i * 2 + 1].to_f64())
+            s.tri.push((s.at.len() / 3 - 1).to_u32())
+        }
+    }
+    s
+}
+/// A wheel with square teeth.
+pub fn gear(teeth: u64, thick: f64) -> Shape {
+    let s = Shape.new()
+    let n = teeth * 4
+    for side in 0..2 {
+        let z = if side == 0 { thick / 2.0 } else { 0.0 - thick / 2.0 }
+        let nz = if side == 0 { 1.0 } else { -1.0 }
+        for ring in 0..2 { for i in 0..=n {
+            let a = i.to_f64() / n.to_f64() * TAU
+            let r = if ring == 0 { 0.32 } else { tooth(i) }
+            s.corner([r * a.cos(), r * a.sin(), z], [0.0, 0.0, nz], 0.5 + r * a.cos() / 2.2, 0.5 + r * a.sin() / 2.2)
+        } }
+        s.weave(1, n.to_u32())
+    }
+    for i in 0..n {
+        let (a, b) = (i.to_f64() / n.to_f64() * TAU, (i + 1).to_f64() / n.to_f64() * TAU)
+        for inner in 0..2 {
+            let (ra, rb) = if inner == 1 { (0.32f64, 0.32f64) } else { (tooth(i), tooth(i + 1)) }
+            let p = [ra * a.cos(), ra * a.sin()]
+            let q = [rb * b.cos(), rb * b.sin()]
+            let turn = if inner == 1 { -1.0 } else { 1.0 }
+            for z in [thick / 2.0, 0.0 - thick / 2.0] { for e in 0..2 {
+                let c = if e == 0 { p } else { q }
+                s.corner([c[0], c[1], z], [(q[1] - p[1]) * turn, (p[0] - q[0]) * turn, 0.0], 0.56 + e.to_f64() * 0.1, 0.62 + z * 0.4)
+            } }
+            s.weave(1, 1)
+        }
+    }
+    s
+}
+fn tooth(i: u64) -> f64 { if i % 4 < 2 { 1.0 } else { 0.78 } }
+
+// Pictures.
+
+/// Smooth noise from 0 to 1 that repeats every 64 steps.
+pub fn cloud(x: f64, y: f64, seed: u64) -> f64 {
+    let (sum, weight, size) = (0.0f64, 0.0f64, 1.0f64)
+    for o in 0u64..4 {
+        let k = 1.0 / size
+        sum += grain(x * size, y * size, seed + o * 77, 64.0 * size) * k
+        weight += k
+        size *= 2.0
+    }
+    sum / weight
+}
+fn grain(x: f64, y: f64, seed: u64, wrap: f64) -> f64 {
+    let (i, j) = (x.floor(), y.floor())
+    let (u, v) = (x - i, y - j)
+    let (a, b) = (u * u * (3.0 - 2.0 * u), v * v * (3.0 - 2.0 * v))
+    let at = [0.0f64; 4]
+    for k in 0u64..4 {
+        let px = (i + (k % 2).to_f64()) - ((i + (k % 2).to_f64()) / wrap).floor() * wrap
+        let py = (j + (k / 2).to_f64()) - ((j + (k / 2).to_f64()) / wrap).floor() * wrap
+        at[k] = (std.hash.mix64(px.to_u64() + py.to_u64() * 65536 + seed * 4294967296) >> 40).to_f64() / 16777216.0
+    }
+    (at[0] * (1.0 - a) + at[1] * a) * (1.0 - b) + (at[2] * (1.0 - a) + at[3] * a) * b
+}
+@derive(Copy)
+pub enum Look { Bricks, Planks, Rust, Marble, Tiles, Normals, Leaf, Ember, Grass, Plate }
+
+fn mix(a: [f64; 3], b: [f64; 3], k: f64) -> [f64; 3] { let t = k.clamp(0.0, 1.0); [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t] }
+
+/// One pixel: red, green, blue and alpha from 0 to 1.
+fn paint(look: Look, u: f64, v: f64) -> [f64; 4] {
+    let fine = cloud(u * 64.0, v * 64.0, 3)
+    let wide = cloud(u * 8.0, v * 8.0, 5)
+    let c = match look {
+        .Bricks => {
+            let row = (v * 8.0).floor()
+            let x = u * 4.0 + (if row.to_u64() % 2 == 0 { 0.0 } else { 0.5 })
+            let (a, b) = (x - x.floor(), v * 8.0 - row)
+            let gap = (a.min(1.0 - a) * 2.0).min(b.min(1.0 - b))
+            let tone = grain(x.floor() + 3.5, row + 7.5, 9, 64.0)
+            mix([0.62, 0.60, 0.56], mix([0.50, 0.20, 0.14], [0.72, 0.36, 0.25], tone + (fine - 0.5) * 0.7), (gap - 0.05) * 25.0)
+        }
+        .Planks => {
+            let p = (u * 5.0).floor()
+            let a = u * 5.0 - p
+            let ring = cloud(u * 40.0 + p * 13.0, v * 3.0, 11)
+            mix([0.12, 0.07, 0.04], mix([0.42, 0.26, 0.14], [0.70, 0.49, 0.29], ring * 1.5 - 0.3), (a.min(1.0 - a) - 0.015) * 40.0)
+        }
+        .Rust => mix(mix([0.34, 0.37, 0.40], [0.52, 0.55, 0.58], fine), mix([0.36, 0.15, 0.06], [0.72, 0.36, 0.13], fine * 1.4 - 0.2), (wide - 0.47) * 9.0)
+        .Marble => mix(mix([0.95, 0.94, 0.92], [0.80, 0.80, 0.82], wide * 1.6 - 0.4), [0.36, 0.39, 0.46], (1.0 - ((u + v) * 6.2832 + wide * 7.0).sin().abs() * 5.0) * (0.35 + fine * 0.6))
+        .Tiles => {
+            let (a, b) = (u * 6.0 - (u * 6.0).floor(), v * 6.0 - (v * 6.0).floor())
+            let even = ((u * 6.0).floor() + (v * 6.0).floor()).to_u64() % 2 == 0
+            mix([0.15, 0.17, 0.2], mix(if even { [0.16, 0.45, 0.52] } else { [0.88, 0.85, 0.76] }, [1.0, 1.0, 1.0], (fine - 0.6) * 0.5), (a.min(1.0 - a).min(b.min(1.0 - b)) - 0.03) * 40.0)
+        }
+        .Normals => {
+            let e = 0.004
+            let dx = cloud((u + e) * 16.0, v * 16.0, 21) - cloud((u - e) * 16.0, v * 16.0, 21)
+            let dy = cloud(u * 16.0, (v + e) * 16.0, 21) - cloud(u * 16.0, (v - e) * 16.0, 21)
+            let n = unit([0.0 - dx * 4.0, dy * 4.0, 1.0])
+            [n[0] * 0.5 + 0.5, n[1] * 0.5 + 0.5, n[2] * 0.5 + 0.5]
+        }
+        .Leaf => mix([0.10, 0.30, 0.10], [0.45, 0.66, 0.22], v + fine * 0.4 - 0.2)
+        .Ember => mix(mix([0.05, 0.03, 0.05], [0.85, 0.22, 0.05], (wide - 0.35) * 3.0), [1.0, 0.86, 0.42], (wide + fine * 0.4 - 0.78) * 5.0)
+        .Grass => mix([0.16, 0.28, 0.09], [0.46, 0.58, 0.22], cloud(u * 60.0, v * 24.0, 31) * 1.3 - 0.15)
+        .Plate => {
+            let (a, b) = (u * 4.0 - (u * 4.0).floor(), v * 4.0 - (v * 4.0).floor())
+            let bolt = std.f64.hypot(a.min(1.0 - a) - 0.12, b.min(1.0 - b) - 0.12)
+            let seam = a.min(1.0 - a).min(b.min(1.0 - b))
+            mix(mix([0.10, 0.11, 0.13], mix([0.36, 0.41, 0.46], [0.50, 0.55, 0.60], fine), (seam - 0.02) * 50.0), [0.78, 0.80, 0.82], (0.035 - bolt) * 60.0)
+        }
+    }
+    let alpha = if look is .Leaf {
+        // Two arcs that meet in tips.
+        let w = 0.36 * (v * 3.1416).sin()
+        let d = (u - 0.5).abs()
+        let vein = if d < 0.012 { 0.6 } else { 1.0 }
+        c = mix([0.7, 0.8, 0.4], c, vein)
+        ((w - d) * 60.0).clamp(0.0, 1.0)
+    } else { 1.0 }
+    [c[0].clamp(0.0, 1.0), c[1].clamp(0.0, 1.0), c[2].clamp(0.0, 1.0), alpha]
+}
+pub fn picture(look: Look, w: u32, h: u32) -> image.Image {
+    let px: Vec<u8> = Vec.with_capacity(w.to_u64() * h.to_u64() * 4)
+    for y in 0..h { for x in 0..w {
+        let c = paint(look, (x.to_f64() + 0.5) / w.to_f64(), (y.to_f64() + 0.5) / h.to_f64())
+        for k in 0..4 { px.push((c[k] * 255.0).round().to_u8()) }
+    } }
+    image.Image { w, h, pixels: px }
+}
+/// A tiny figure in hard pixels, one character for each.
+fn sprite() -> image.Image {
+    let rows: [str; 12] = [
+        "....kkkk....", "...krrrrk...", "..krrrrrrk..", "..kssssssk..", "..kskssksk..", "..kssssssk..",
+        "...kkkkkk...", "..kbbbbbbk..", ".kbkbbbbkbk.", ".ks.kbbk.sk.", "...kbkkbk...", "...kk..kk...",
+    ]
+    let img = image.Image { w: 12, h: 12, pixels: Vec.filled(576, 0u8) }
+    for y in 0..12 { for x in 0..12 {
+        let c: [u8; 4] = match rows[y].byte(x) { 'k' => [26, 22, 34, 255], 'r' => [201, 62, 56, 255], 's' => [240, 196, 150, 255], 'b' => [62, 108, 190, 255], _ => [0, 0, 0, 0] }
+        for k in 0..4 { img.pixels[(y * 12 + x) * 4 + k] = c[k] }
+    } }
+    img
+}
+/// An uncompressed or run length coded TGA, stored from the bottom up.
+pub fn tga(img: image.Image, packed: bool) -> Vec<u8> {
+    let out: Vec<u8> = [0, 0, if packed { 10 } else { 2 }, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    out.push_u16_le(img.w.to_u16())
+    out.push_u16_le(img.h.to_u16())
+    out.push(32)
+    out.push(8)
+    let w = img.w.to_u64()
+    for row in 0..img.h.to_u64() {
+        let base = (img.h.to_u64() - 1 - row) * w * 4
+        let x: u64 = 0
+        while x < w {
+            let run: u64 = 1
+            if packed { while x + run < w && run < 128 && img.pixels.view_of()[base + x * 4..base + x * 4 + 4].eq(img.pixels.view_of()[base + (x + run) * 4..base + (x + run) * 4 + 4]) { run += 1 } }
+            if packed { out.push(if run > 1 { (run + 127).to_u8() } else { 0 }) }
+            for k in [2u64, 1, 0, 3] { out.push(img.pixels[base + x * 4 + k]) }
+            x += run
+        }
+    }
+    out
+}
+
+// 3D files.
+
+/// A part of a model: a shape with a colour, or with a texture, and its place.
+pub struct Piece { pub shape: Shape, pub color: [f64; 4] = [1.0; 4], pub look: Option<Look> = .None, pub node: str = "" }
+
+/// A binary glTF file. Each clip turns the first node.
+pub fn glb(pieces: [Piece], clips: [str]) -> Vec<u8> fails { image.Error } {
+    let bin = std.bytes.Bytes.new()
+    let views: Vec<str> = []
+    let accessors: Vec<str> = []
+    let (meshes, nodes, materials, textures, images, shown): (Vec<str>, Vec<str>, Vec<str>, Vec<str>, Vec<str>, Vec<str>) = ([], [], [], [], [], [])
+    for i in 0..pieces.len() {
+        let p = pieces[i]
+        let n = p.shape.at.len() / 3
+        let (low, high) = ([1.0e9f32; 3], [-1.0e9f32; 3])
+        for k in 0..p.shape.at.len() { low[k % 3] = low[k % 3].min(p.shape.at[k]); high[k % 3] = high[k % 3].max(p.shape.at[k]) }
+        let first = accessors.len()
+        let range = ",\"min\":[${low[0]},${low[1]},${low[2]}],\"max\":[${high[0]},${high[1]},${high[2]}]"
+        for lane in 0..3 {
+            let at = bin.len()
+            if lane == 0 { for x in p.shape.at { bin.push_u32_le(x.to_bits()) } } else if lane == 1 { for x in p.shape.normal { bin.push_u32_le(x.to_bits()) } } else { for x in p.shape.uv { bin.push_u32_le(x.to_bits()) } }
+            accessors.push("{\"bufferView\":${views.len()},\"componentType\":5126,\"count\":$n,\"type\":\"${if lane == 2 { "VEC2" } else { "VEC3" }}\"${if lane == 0 { range } else { "" }}}")
+            views.push("{\"buffer\":0,\"byteOffset\":$at,\"byteLength\":${bin.len() - at}}")
+        }
+        let at = bin.len()
+        for t in p.shape.tri { bin.push_u32_le(t) }
+        accessors.push("{\"bufferView\":${views.len()},\"componentType\":5125,\"count\":${p.shape.tri.len()},\"type\":\"SCALAR\"}")
+        views.push("{\"buffer\":0,\"byteOffset\":$at,\"byteLength\":${bin.len() - at}}")
+        let art = ""
+        if p.look is .Some(look) {
+            let at = bin.len()
+            bin.push_bytes(image.png_encode(picture(look, 256, 256))?)
+            images.push("{\"mimeType\":\"image/png\",\"bufferView\":${views.len()}}")
+            views.push("{\"buffer\":0,\"byteOffset\":$at,\"byteLength\":${bin.len() - at}}")
+            while bin.len() % 4 != 0 { bin.push_byte(0) }
+            art = ",\"baseColorTexture\":{\"index\":${textures.len()}}"
+            textures.push("{\"source\":${textures.len()}}")
+        }
+        materials.push("{\"name\":\"m$i\",\"pbrMetallicRoughness\":{\"baseColorFactor\":[${p.color[0]},${p.color[1]},${p.color[2]},${p.color[3]}]$art}${if p.color[3] < 1.0 { ",\"alphaMode\":\"BLEND\"" } else { "" }}}")
+        meshes.push("{\"primitives\":[{\"attributes\":{\"POSITION\":$first,\"NORMAL\":${first + 1},\"TEXCOORD_0\":${first + 2}},\"indices\":${first + 3},\"material\":$i}]}")
+        nodes.push("{\"mesh\":$i${if p.node == "" { "" } else { ",${p.node}" }}}")
+        shown.push("$i")
+    }
+    let moves: Vec<str> = []
+    for c in clips {
+        let at = bin.len()
+        for x in [0.0f32, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.7071, 0.0, 0.7071] { bin.push_u32_le(x.to_bits()) }
+        let a = accessors.len()
+        accessors.push("{\"bufferView\":${views.len()},\"componentType\":5126,\"count\":2,\"type\":\"SCALAR\",\"min\":[0],\"max\":[1]}")
+        accessors.push("{\"bufferView\":${views.len() + 1},\"componentType\":5126,\"count\":2,\"type\":\"VEC4\"}")
+        views.push("{\"buffer\":0,\"byteOffset\":$at,\"byteLength\":8}")
+        views.push("{\"buffer\":0,\"byteOffset\":${at + 8},\"byteLength\":32}")
+        moves.push("{\"name\":\"$c\",\"channels\":[{\"sampler\":0,\"target\":{\"node\":0,\"path\":\"rotation\"}}],\"samplers\":[{\"input\":$a,\"output\":${a + 1}}]}")
+    }
+    let doc = "{\"asset\":{\"version\":\"2.0\",\"generator\":\"blood-vault fixtures\"},\"scene\":0,\"scenes\":[{\"nodes\":[${std.text.join(shown, ",")}]}]"
+    doc.push(",\"nodes\":[${std.text.join(nodes, ",")}],\"meshes\":[${std.text.join(meshes, ",")}],\"materials\":[${std.text.join(materials, ",")}]")
+    if textures.len() > 0 { doc.push(",\"textures\":[${std.text.join(textures, ",")}],\"images\":[${std.text.join(images, ",")}]") }
+    if moves.len() > 0 { doc.push(",\"animations\":[${std.text.join(moves, ",")}]") }
+    doc.push(",\"accessors\":[${std.text.join(accessors, ",")}],\"bufferViews\":[${std.text.join(views, ",")}],\"buffers\":[{\"byteLength\":${bin.len()}}]}")
+    pack(doc, bin.view_of())
+}
+/// The two chunks of a .glb file.
+pub fn pack(move doc: str, bin: [u8]) -> Vec<u8> {
+    while doc.len() % 4 != 0 { doc.push(" ") }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"glTF")
+    for x in [2u64, 28 + doc.len() + bin.len(), doc.len()] { out.push_u32_le(x.to_u32()) }
+    out.push_bytes(b"JSON")
+    out.push_str(doc)
+    out.push_u32_le(bin.len().to_u32())
+    out.push_bytes(b"BIN\x00")
+    out.push_bytes(bin)
+    out.into_vec()
+}
+/// OBJ text for shapes, each under its own name and material.
+pub fn obj(library: str, parts: [(str, Shape)]) -> str {
+    let out = "# made by blood-vault fixtures\nmtllib $library\n"
+    let first: u64 = 1
+    for p in parts {
+        out.push("o ${p.0}\nusemtl ${p.0}\n")
+        for i in 0..p.1.at.len() / 3 {
+            out.push("v ${p.1.at[i * 3]} ${p.1.at[i * 3 + 1]} ${p.1.at[i * 3 + 2]}\n")
+            out.push("vn ${p.1.normal[i * 3]} ${p.1.normal[i * 3 + 1]} ${p.1.normal[i * 3 + 2]}\n")
+        }
+        for t in 0..p.1.tri.len() / 3 {
+            out.push("f")
+            for k in 0..3 { let v = first + p.1.tri[t * 3 + k].to_u64(); out.push(" $v//$v") }
+            out.push("\n")
+        }
+        first += p.1.at.len() / 3
+    }
+    out
+}
+
+// Sounds.
+
+/// 16 bit samples: a chord that fades, a drum, or noise that swells.
+pub fn sound(kind: u64, rate: u64, frames: u64, channels: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..frames {
+        let t = i.to_f64() / rate.to_f64()
+        let end = frames.to_f64() / rate.to_f64()
+        let v = match kind {
+            0 => ((t * 220.0 * TAU).sin() + (t * 277.2 * TAU).sin() + (t * 329.6 * TAU).sin()) / 3.2 * (0.0 - t * 2.4).exp() * (t * 60.0).min(1.0)
+            1 => (TAU * (48.0 * t + 14.0 * (1.0 - (0.0 - t * 22.0).exp()))).sin() * (0.0 - t * 7.0).exp()
+            _ => (grain(t * 9000.0, 0.5, 5, 1.0e6) * 2.0 - 1.0) * (t / end * 3.1416).sin() * (0.45 + 0.4 * (t * 9.0).sin())
+        }
+        for _ in 0..channels { out.push_u16_le((v.clamp(-1.0, 1.0) * 32000.0).to_i16().to_u16()) }
+    }
+    out
+}
+pub fn wav(pcm: [u8], rate: u64, channels: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"RIFF")
+    out.push_u32_le((36 + pcm.len()).to_u32())
+    out.push_bytes(b"WAVEfmt ")
+    out.push_u32_le(16)
+    out.push_u16_le(1)
+    out.push_u16_le(channels.to_u16())
+    out.push_u32_le(rate.to_u32())
+    out.push_u32_le((rate * channels * 2).to_u32())
+    out.push_u16_le((channels * 2).to_u16())
+    out.push_u16_le(16)
+    out.push_bytes(b"data")
+    out.push_u32_le(pcm.len().to_u32())
+    out.push_bytes(pcm)
+    out.into_vec()
+}
+/// Silent MPEG 1 layer 3 frames: 128 kbit/s, 44.1 kHz, 26.12 ms each.
+pub fn mp3(frames: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..frames {
+        for b in b"\xff\xfb\x90\x00" { out.push(b) }
+        for _ in 4..417 { out.push(0) }
+    }
+    out
+}
+/// The first and the last page of an Ogg Vorbis file. Enough to tell its length, not to play it.
+pub fn ogg(rate: u64, channels: u8, frames: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for page in 0..2 {
+        out.push_bytes(b"OggS\x00")
+        out.push_byte(if page == 0 { 2 } else { 4 })
+        out.push_u64_le(if page == 0 { 0 } else { frames })
+        out.push_u32_le(7)
+        out.push_u32_le(page.to_u32())
+        out.push_u32_le(0)
+        out.push_byte(1)
+        out.push_byte(30)
+        if page == 0 {
+            out.push_bytes(b"\x01vorbis\x00\x00\x00\x00")
+            out.push_byte(channels)
+            out.push_u32_le(rate.to_u32())
+            for _ in 0..3 { out.push_u32_le(0) }
+            out.push_bytes(b"\xb8\x01")
+        } else { for _ in 0..30 { out.push_byte(0) } }
+    }
+    out.into_vec()
+}
+
+const WATER: str = """
+    // Two waves and a bright crest.
+    struct Globals { view: mat4x4<f32>, time: f32 }
+    @group(0) @binding(0) var<uniform> globals: Globals;
+
+    @vertex
+    fn vs(@location(0) at: vec3<f32>) -> @builtin(position) vec4<f32> {
+        let lift = sin(at.x * 1.7 + globals.time) * 0.12
+                 + sin(at.z * 2.3 - globals.time * 1.4) * 0.07;
+        return globals.view * vec4(at.x, at.y + lift, at.z, 1.0);
+    }
+
+    @fragment
+    fn fs() -> @location(0) vec4<f32> {
+        return vec4(0.08, 0.34, 0.42, 1.0);
+    }
+
+    """
+const GLOW: str = """
+    #version 450
+    // A soft ring around bright parts.
+    layout(location = 0) in vec2 uv;
+    layout(location = 0) out vec4 color;
+    layout(binding = 0) uniform sampler2D scene;
+
+    void main() {
+        vec3 sum = vec3(0.0);
+        for (int i = -4; i <= 4; i++)
+            sum += max(texture(scene, uv + vec2(i, 0) * 0.004).rgb - 0.8, 0.0);
+        color = vec4(texture(scene, uv).rgb + sum / 9.0, 1.0);
+    }
+
+    """
+
+fn put(root: str, rel: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(root, rel)
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? root)?
+    std.sys.Fs.write_atomic(path, bytes)?
+}
+
+/// glTF factors are linear light, so the colours given here as seen on screen are converted.
+fn flat(shape: Shape, r: f64, g: f64, b: f64) -> Piece { Piece { shape: shape.clone(), color: [r.pow(2.2), g.pow(2.2), b.pow(2.2), 1.0] } }
+fn dressed(shape: Shape, look: Look) -> Piece { Piece { shape: shape.clone(), look: .Some(look) } }
+
+/// Everything the tests and the showcase use.
+pub fn write_all(root: str) needs { std.sys.Fs } fails { std.sys.IoError, image.Error, flac.Error } {
+    // Models.
+    put(root, "models/crate.glb", glb([dressed(cuboid(1.2, 1.2, 1.2), .Planks)], [])?)?
+    put(root, "models/knot.glb", glb([dressed(knot(2.0, 3.0, 0.2, 220, 20), .Rust)], ["spin"])?)?
+    put(root, "models/vase.glb", glb([dressed(lathe([(0.0, 0.0), (0.42, 0.0), (0.46, 0.05), (0.62, 0.35), (0.66, 0.6), (0.56, 0.9), (0.32, 1.15), (0.26, 1.3), (0.36, 1.45), (0.33, 1.45), (0.22, 1.3), (0.25, 1.1)], 48, 3.0), .Marble)], [])?)?
+    put(root, "models/rock.glb", glb([Piece { shape: rock(4, 0.42, 12), color: [0.30, 0.27, 0.24, 1.0] }], [])?)?
+    put(root, "models/gear.glb", glb([Piece { shape: gear(14, 0.36), look: .Some(Look.Plate) }], ["turn", "stop"])?)?
+    let trunk = lathe([(0.16, 0.0), (0.11, 0.3), (0.09, 0.9)], 10, 1.0)
+    let tree: Vec<Piece> = [flat(trunk, 0.36, 0.22, 0.12)]
+    for k in 0..3 {
+        let y = 0.55 + k.to_f64() * 0.42
+        let r = 0.78 - k.to_f64() * 0.19
+        tree.push(flat(lathe([(0.0, y), (r, y), (0.0, y + 0.72)], 9, 1.0), 0.16 + k.to_f64() * 0.05, 0.42 + k.to_f64() * 0.07, 0.20))
+    }
+    put(root, "models/pine.glb", glb(tree, ["sway"])?)?
+    // A robot of boxes: many parts, a turned node, and the clips of a character.
+    let robot: Vec<Piece> = [dressed(cuboid(0.9, 0.9, 0.55), .Plate)]
+    let at: [(f64, f64, f64); 7] = [(0.0, 0.78, 0.0), (-0.62, 0.02, 0.0), (0.62, 0.02, 0.0), (-0.24, -0.82, 0.0), (0.24, -0.82, 0.0), (-0.15, 0.82, 0.29), (0.15, 0.82, 0.29)]
+    for k in 0..7 {
+        let part = if k == 0 { cuboid(0.62, 0.5, 0.54) } else if k < 3 { cuboid(0.24, 0.9, 0.28) } else if k < 5 { cuboid(0.3, 0.76, 0.34) } else { cuboid(0.13, 0.13, 0.06) }
+        let p = if k > 4 { flat(part, 0.10, 0.85, 0.95) } else if k == 0 { flat(part, 0.90, 0.58, 0.16) } else { flat(part, 0.42, 0.46, 0.52) }
+        let tilt = if k == 2 { ",\"rotation\":[-0.3827,0,0,0.9239]" } else { "" }
+        p.node = "\"translation\":[${at[k].0},${at[k].1},${if k == 2 { 0.3 } else { at[k].2 }}]$tilt"
+        robot.push(p)
+    }
+    put(root, "models/robot.glb", glb(robot, ["idle", "walk", "run", "attack"])?)?
+    let lamp = Piece { shape: lathe([(0.0, 0.2), (0.36, 0.26), (0.46, 0.6), (0.36, 0.94), (0.0, 1.0)], 32, 1.0), color: [0.55, 0.85, 1.0, 0.35] }
+    put(root, "models/lantern.glb", glb([flat(lathe([(0.0, 0.0), (0.5, 0.0), (0.5, 0.12), (0.2, 0.2), (0.0, 0.2)], 32, 1.0), 0.20, 0.18, 0.17), flat(lathe([(0.0, 0.2), (0.12, 0.3), (0.16, 0.45), (0.0, 0.8)], 16, 1.0), 1.0, 0.52, 0.10), flat(lathe([(0.0, 1.0), (0.3, 0.98), (0.12, 1.12), (0.0, 1.16)], 32, 1.0), 0.20, 0.18, 0.17), lamp], [])?)?
+    let goblet = lathe([(0.0, 0.0), (0.4, 0.0), (0.38, 0.05), (0.08, 0.12), (0.06, 0.5), (0.2, 0.62), (0.4, 0.85), (0.42, 1.2), (0.38, 1.2), (0.36, 0.88), (0.0, 0.66)], 40, 1.0)
+    let ball = lathe([(0.0, -0.16), (0.12, -0.11), (0.16, 0.0), (0.12, 0.11), (0.0, 0.16)], 20, 1.0)
+    let gem = Shape.new()
+    gem.join(ball, 0.0, 0.32, 0.0)
+    put(root, "models/goblet.obj", obj("goblet.mtl", [("gold", goblet), ("ruby", gem)]))?
+    put(root, "models/goblet.mtl", "newmtl gold\nKd 0.92 0.69 0.26\nnewmtl ruby\nKd 0.75 0.08 0.16\n")?
+    put(root, "models/stairs.obj", stairs())?
+
+    // Textures and sprites.
+    put(root, "textures/bricks.png", image.png_encode(picture(.Bricks, 512, 512))?)?
+    put(root, "textures/planks.jpg", image.jpeg_encode(picture(.Planks, 512, 512), 90)?)?
+    put(root, "textures/marble.webp", image.webp_encode(picture(.Marble, 384, 384))?)?
+    put(root, "textures/tiles.bmp", image.bmp_encode(picture(.Tiles, 256, 256))?)?
+    put(root, "textures/rock_normal.png", image.png_encode(picture(.Normals, 512, 512))?)?
+    put(root, "textures/ember.tga", tga(picture(.Ember, 256, 256), true))?
+    put(root, "textures/grass_wide.png", image.png_encode(picture(.Grass, 640, 256))?)?
+    put(root, "textures/plate.png", image.png_encode(picture(.Plate, 512, 512))?)?
+    put(root, "sprites/leaf.png", image.png_encode(picture(.Leaf, 200, 256))?)?
+    put(root, "sprites/hero.png", image.png_encode(sprite())?)?
+
+    // Sounds.
+    put(root, "audio/chord.wav", wav(sound(0, 44100, 88200, 2), 44100, 2))?
+    put(root, "audio/kick.wav", wav(sound(1, 22050, 11025, 1), 22050, 1))?
+    let wind = sound(2, 32000, 96000, 1)
+    put(root, "audio/wind.flac", flac.encode(flac.Format { sample_rate: 32000, channels: 1, bits_per_sample: 16 }, wind)?)?
+    put(root, "audio/silence.mp3", mp3(100))?
+    put(root, "audio/theme.ogg", ogg(48000, 2, 48000 * 95))?
+
+    // Text.
+    put(root, "shaders/water.wgsl", WATER)?
+    put(root, "shaders/glow.frag", GLOW)?
+    put(root, "docs/readme.md", "# Test assets\n\nAll of this is computed. Nothing was drawn or recorded.\n")?
+    put(root, "data/level.json", "{\n  \"name\": \"cave\",\n  \"spawns\": [[1, 2], [3, 4]]\n}\n")?
+
+    // Exact copies, ignored files and build output.
+    let copy = std.sys.Fs.read(std.path.join(root, "textures/bricks.png"))?
+    put(root, "old/bricks_copy.png", copy)?
+    put(root, "old/bricks (1).png", copy)?
+    put(root, ".gitignore", "cache/\n*.tmp.png\n!keep.tmp.png\n")?
+    put(root, "cache/baked.png", copy)?
+    put(root, "old/skip.tmp.png", copy)?
+    put(root, "old/keep.tmp.png", image.png_encode(picture(.Ember, 32, 32))?)?
+    put(root, ".hidden/secret.png", copy)?
+    put(root, "build/main.o", "\x7fELF")?
+
+    // Damage of many kinds.
+    let whole = std.sys.Fs.read(std.path.join(root, "models/crate.glb"))?
+    put(root, "damaged/cut.glb", whole.view_of()[..whole.len() / 2])?
+    put(root, "damaged/cut.png", copy.view_of()[..copy.len() / 3])?
+    put(root, "damaged/not_a_picture.png", "this is text\n")?
+    put(root, "damaged/empty.glb", "")?
+    put(root, "damaged/noise.jpg", sound(2, 8000, 3000, 1))?
+    put(root, "damaged/cut.wav", wav(sound(1, 8000, 4000, 1), 8000, 1).view_of()[..3000])?
+    put(root, "damaged/wild_index.glb", pack("{\"asset\":{\"version\":\"2.0\"},\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0},\"indices\":1}]}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\",\"min\":[0,0,0],\"max\":[1,1,1]},{\"bufferView\":0,\"componentType\":5125,\"count\":9,\"type\":\"SCALAR\"}],\"bufferViews\":[{\"buffer\":0,\"byteLength\":36}],\"buffers\":[{\"byteLength\":36}]}", sound(1, 8000, 18, 1)))?
+    put(root, "damaged/huge_count.glb", pack("{\"asset\":{\"version\":\"2.0\"},\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0}}]}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":18446744073709551615,\"type\":\"VEC3\"}],\"bufferViews\":[{\"buffer\":0,\"byteLength\":36}],\"buffers\":[{\"byteLength\":36}]}", sound(1, 8000, 18, 1)))?
+    put(root, "damaged/node_loop.glb", pack("{\"asset\":{\"version\":\"2.0\"},\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"children\":[1]},{\"children\":[0]}]}", sound(1, 8000, 2, 1)))?
+    put(root, "damaged/escape.gltf", "{\"asset\":{\"version\":\"2.0\"},\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0,\"rotation\":[0,0.3827,0,0.9239]}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0}}]}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\",\"min\":[0,0,0],\"max\":[1,1,1]}],\"bufferViews\":[{\"buffer\":0,\"byteLength\":36}],\"buffers\":[{\"uri\":\"../../outside.bin\",\"byteLength\":36}]}")?
+}
+
+/// Steps of boxes, written without normals, so that the renderer must find them.
+fn stairs() -> str {
+    let out = "# no normals here\ng steps\n"
+    for k in 0..5 {
+        let (y, z) = ((k + 1).to_f64() * 0.2, 1.0 - k.to_f64() * 0.3)
+        let box: [(f64, f64, f64); 8] = [(-0.6, 0.0, z), (0.6, 0.0, z), (0.6, y, z), (-0.6, y, z), (-0.6, 0.0, z - 0.3), (0.6, 0.0, z - 0.3), (0.6, y, z - 0.3), (-0.6, y, z - 0.3)]
+        for v in box { out.push("v ${v.0} ${v.1} ${v.2}\n") }
+        // Counted back from the newest vertex.
+        out.push("f -8 -7 -6 -5\nf -7 -3 -2 -6\nf -3 -4 -1 -2\nf -4 -8 -5 -1\nf -5 -6 -2 -1\n")
+    }
+    out
+}
+
+/// `n` small files in folders of a hundred, every one different.
+pub fn write_many(root: str, n: u64) needs { std.sys.Fs } fails { std.sys.IoError, image.Error } {
+    let things: [str; 10] = ["helmet", "crate", "tree", "sword", "door", "lamp", "rock", "wall", "chair", "engine"]
+    let ways: [str; 8] = ["rusty", "golden", "broken", "small", "ancient", "wooden", "blue", "heavy"]
+    let small = picture(.Bricks, 24, 24)
+    let shape = cuboid(1.0, 1.0, 1.0)
+    for i in 0..n {
+        let name = "${ways[i / 7 % 8]}_${things[i % 10]}_$i"
+        let dir = "many/${things[i / 1000 % 10]}s/set_${i / 100}"
+        let clips: Vec<str> = if i % 20 == 4 { ["walk", "idle"] } else { [] }
+        match i % 10 {
+            0 | 1 | 2 | 3 => {
+                for k in 0u64..4 { small.pixels[k * 4] = (i >> (k * 8)).to_u8() }
+                put(root, "$dir/$name.png", image.png_encode(small)?)?
+            }
+            4 | 5 => put(root, "$dir/$name.glb", glb([Piece { shape: shape.clone(), color: [(i % 256).to_f64() / 256.0, (i / 256 % 256).to_f64() / 256.0, (i / 65536).to_f64() / 256.0, 1.0] }], clips)?)?
+            6 => put(root, "$dir/$name.wav", wav(sound(1, 8000, 400 + i % 97, 1), 8000, 1))?
+            7 => put(root, "$dir/$name.wgsl", "// $name\n$WATER")?
+            8 => put(root, "$dir/$name.json", "{\"id\": $i, \"name\": \"$name\"}\n")?
+            // One in ten has the content of another file.
+            _ => put(root, "$dir/$name.md", "# Notes ${i / 40}\n")?
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } { make(std.os.args()) }
+
+fn make(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() == 0 { std.sys.Stdio.eprintln("fixtures DIR [N]"); return 2 }
+    let n = if args.len() > 1 { std.num.parse_u64(args[1]) catch { _ => 0 } } else { 0 }
+    let made: Option<bool> = try { if n > 0 { write_many(args[0], n)? } else { write_all(args[0])? }; true }
+    if made is .Some(_) { return 0 }
+    std.sys.Stdio.eprintln("the fixtures could not be written")
+    1
+}

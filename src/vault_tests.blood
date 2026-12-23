@@ -1,0 +1,146 @@
+/// Tests for the pure parts. What needs files and the program is in tests/run.py.
+namespace vault
+
+priv fn slipped(a: str, b: str) -> u64 {
+    let rows: Vec<u8> = Vec.filled(4096, 0u8)
+    slips(a, b, mut rows)
+}
+priv fn checked(name: str, json: str) -> str {
+    let v = std.json.Value.parse(json) ?? .Null
+    try { fits(tool(name)?, v)?; "" } catch { Fault { says, .. } => says.clone() }
+}
+
+test "words match best at the start of a word in the file name" {
+    let t = "props/old/rusty_helmet.glb"
+    let name = (10u64, 26u64)
+    assert score(t, "helmet", name) > score(t, "elmet", name)
+    assert score(t, "rusty", name) > score(t, "props", name)
+    assert score(t, "sword", name) == 0
+}
+
+test "typing mistakes" {
+    assert slipped("helmet", "helmet") == 0
+    assert slipped("hlemet", "helmet") == 1
+    assert slipped("helmt", "helmet") == 1
+    assert slipped("helmett", "helmet") == 1
+    assert slipped("sword", "helmet") == 99
+}
+
+test "sizes in words" {
+    assert size_of_text(text("10MB")) == .Some(10485760)
+    assert size_of_text(text("1.5 kb")) == .Some(1536)
+    assert size_of_text(count(77)) == .Some(77)
+    assert size_of_text(text("big")) is .None
+}
+
+test "arguments are checked against the one table" {
+    assert checked("search", "{\"query\":\"x\",\"kind\":[\"image\"],\"limit\":5}") == ""
+    assert checked("search", "{\"min_width\":\"wide\"}") != ""
+    assert checked("search", "{\"colour\":\"red\"}") != ""
+    assert checked("inspect", "{}") != ""
+    assert checked("nope", "{}") != ""
+    for t in tools() { assert schema(t).is_object() }
+}
+
+test "kinds and names" {
+    assert kind_of(extension("a/B.PNG")) is .Image
+    assert kind_of(extension("a/b.gltf")) is .Model
+    assert kind_of(extension("x.wgsl")) is .Shader
+    assert extension("a.b/c") == ""
+    assert leaf("a/b/c.png") == "c.png"
+    for i in 0u64..11 { assert Kind.of(i).id() == i }
+}
+
+test "a folder does not hold its neighbour with a longer name" {
+    assert inside("/art/a.png", "/art")
+    assert inside("/art", "/art")
+    assert !inside("/artwork/a.png", "/art")
+    assert inside("/x", "/")
+}
+
+test "numbers for people" {
+    assert human(0) == "0 B"
+    assert human(1536) == "1.5 KB"
+    assert grouped(1234567) == "1,234,567"
+    assert clock(95000) == "1:35"
+    assert clock(500) == "0.5 s"
+}
+
+test "OBJ faces of every form" {
+    let o = obj_read("v 0 0 0\nv 1 0 0\nv 1 2 0\nv 0 2 -1.5e0\nf 1 2 3 4\nf -4//-1 -3 -2\nf 1/1/1 2/2/2 3/3/3\n") catch { Broken { .. } => { assert false; return } }
+    assert o.vertices == 4
+    let .Some(b) = o.mesh.bounds() else { assert false; return }
+    assert b.1[1] == 2.0f32
+    assert b.0[2] == -1.5f32
+    let bad = (try obj_read("v 0 0 0\nf 1 2 9\n")).ok()
+    assert bad is .None
+}
+
+test "a TGA survives both codings" {
+    // 2 x 2, 32 bits, top down: red, green, blue, half clear white.
+    let head: Vec<u8> = [0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 2, 0, 32, 40]
+    let px: [u8; 16] = [0, 0, 255, 255, 0, 255, 0, 255, 255, 0, 0, 255, 255, 255, 255, 128]
+    let flat = head.clone()
+    for b in px { flat.push(b) }
+    let packed = head.clone()
+    packed[2] = 10
+    packed.push(3)
+    for b in px { packed.push(b) }
+    let a = tga_decode(flat) catch { _ => { assert false; return } }
+    let b = tga_decode(packed) catch { _ => { assert false; return } }
+    assert a.pixels[0] == 255 && a.pixels[1] == 0 && a.pixels[15] == 128
+    assert a.pixels.view_of().eq(b.pixels.view_of())
+    let short = (try tga_decode(flat.view_of()[..20])).ok()
+    assert short is .None
+}
+
+test "a TGA palette can start above zero" {
+    // 2 x 1, one byte for each pixel, two colours that pixels call 5 and 6.
+    let file: Vec<u8> = [0, 1, 1, 5, 0, 2, 0, 24, 0, 0, 0, 0, 2, 0, 1, 0, 8, 32, 10, 20, 30, 40, 50, 60, 6, 5]
+    let a = tga_decode(file) catch { _ => { assert false; return } }
+    let want: [u8; 8] = [60, 50, 40, 255, 30, 20, 10, 255]
+    assert a.pixels.view_of().eq(want)
+    // One below the start and one past the end.
+    for wrong in [4u8, 7] {
+        file[24] = wrong
+        let bad = (try tga_decode(file)).ok()
+        assert bad is .None
+    }
+}
+
+test "TGA rows can start at any corner" {
+    // 2 x 2 grey: the pixels 1, 2, 3, 4 as stored, and where each corner puts them.
+    let cases: [(u8, [u8; 4]); 4] = [(0, [3, 4, 1, 2]), (16, [4, 3, 2, 1]), (32, [1, 2, 3, 4]), (48, [2, 1, 4, 3])]
+    for one in cases {
+        let file: Vec<u8> = [0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 2, 0, 8, one.0, 1, 2, 3, 4]
+        let a = tga_decode(file) catch { _ => { assert false; return } }
+        for k in 0..4 { assert a.pixels[k * 4] == one.1[k] }
+    }
+}
+
+test "A-law and mu-law bytes" {
+    // From the tables of ITU-T G.711, scaled to 16 bits.
+    assert law(0xd5, true) == 8.0 / 32768.0
+    assert law(0x55, true) == -8.0 / 32768.0
+    assert law(0xaa, true) == 32256.0 / 32768.0
+    assert law(0x2a, true) == -32256.0 / 32768.0
+    assert law(0xff, false) == 0.0
+    assert law(0x80, false) == 32124.0 / 32768.0
+    assert law(0x00, false) == -32124.0 / 32768.0
+}
+
+test "a model may use only so much" {
+    let l = Load { left: 100 }
+    let first = (try l.spend(60)).ok()
+    let second = (try l.spend(60)).ok()
+    let third = (try l.spend(40)).ok()
+    assert first is .Some(_)
+    assert second is .None
+    assert third is .Some(_)
+}
+
+test "text fits its room" {
+    let s = fitted("a_very_long_file_name_for_a_small_cell.png", 10.0, 90.0)
+    assert text_width(s, 10.0) <= 90.0
+    assert fitted("a.png", 10.0, 90.0) == "a.png"
+}

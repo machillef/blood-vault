@@ -1,0 +1,185 @@
+/// Finding assets. Words must all match, in the path, the clip names or the tags. When nothing
+/// matches, a second pass forgives typing mistakes.
+namespace vault
+
+pub struct Query {
+    pub words: Vec<str> = []
+    /// A bit for each kind, 0 for all.
+    pub kinds: u64 = 0
+    pub ext: Vec<str> = []
+    /// Only inside this folder.
+    pub under: str = ""
+    pub tags: Vec<str> = []
+    pub least: [u64; 6] = [0; 6]
+    pub most: [u64; 6] = [18446744073709551615; 6]
+    pub twins: bool = false
+    pub damaged: bool = false
+    pub animated: bool = false
+    pub sort: str = ""
+}
+/// What `least` and `most` limit, in order.
+pub const LIMITS: [str; 6] = ["width", "height", "triangles", "size", "seconds", "modified"]
+
+pub struct Hits { pub ids: Vec<u64>, pub rough: bool }
+
+priv fn letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c >= 128 }
+
+/// How well one word fits a search text whose file name lies in `name`. 0 is no match.
+priv fn score(t: [u8], word: [u8], name: (u64, u64)) -> u64 {
+    let best: u64 = 0
+    let at = std.bytes.find(t, 0, t.len(), word)
+    while at < t.len() {
+        let edge = at == 0 || !letter(t[at - 1]) || (t[at - 1] < '0' || t[at - 1] > '9') != (word[0] < '0' || word[0] > '9')
+        let end = at + word.len()
+        let whole = edge && (end == t.len() || !letter(t[end]))
+        let points: u64 = if at >= name.0 && at < name.1 {
+            if at == name.0 && (end == name.1 || t[end] == '.') { 100 } else if whole { 70 } else if at == name.0 { 60 } else if edge { 50 } else { 30 }
+        } else if whole { 20 } else if edge { 14 } else { 8 }
+        best = std.num.max(best, points)
+        at = std.bytes.find(t, at + 1, t.len(), word)
+    }
+    best
+}
+
+/// Whether one word turns into another by few enough slips: 1 up to five letters, 2 above.
+priv fn slips(a: [u8], b: [u8], mut rows: [u8]) -> u64 {
+    let (n, m) = (a.len(), b.len())
+    let most: u64 = if n > 5 { 2 } else { 1 }
+    if n + most < m || m + most < n || m > 40 || n > 40 { return 99 }
+    // Three rows of the edit table, so that swapped neighbours count as one slip.
+    let wide = m + 1
+    for j in 0..wide { rows[wide + j] = j.to_u8() }
+    let low: u8 = 0
+    for i in 1..=n {
+        for j in 0..wide { rows[j] = rows[wide + j]; if i > 1 { rows[wide * 2 + j] = rows[wide * 3 + j] } }
+        // rows: [previous][current][two back][previous copy]
+        rows[wide] = i.to_u8()
+        low = rows[wide]
+        for j in 1..=m {
+            let same = a[i - 1] == b[j - 1]
+            let v = std.num.min(std.num.min(rows[j], rows[wide + j - 1]) + 1, rows[j - 1] + (if same { 0 } else { 1 }))
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] { v = std.num.min(v, rows[wide * 2 + j - 2] + 1) }
+            rows[wide + j] = v
+            low = std.num.min(low, v)
+        }
+        for j in 0..wide { rows[wide * 3 + j] = rows[j] }
+        if low.to_u64() > most { return 99 }
+    }
+    let d = rows[wide + m].to_u64()
+    if d > most { 99 } else { d }
+}
+/// The best near match of `word` among the words of a text.
+priv fn near(t: [u8], word: [u8], name: (u64, u64), mut rows: [u8]) -> u64 {
+    if word.len() < 3 { return score(t, word, name) }
+    let (best, from) = (0u64, 0u64)
+    for i in 0..=t.len() {
+        if i < t.len() && letter(t[i]) { continue }
+        if i > from {
+            let d = slips(word, t[from..i], mut rows)
+            if d < 99 { best = std.num.max(best, (if from >= name.0 && from < name.1 { 40u64 } else { 12u64 }) - d * 5) }
+        }
+        from = i + 1
+    }
+    best
+}
+
+priv fn Query.fits(q: Query, ix: Index, i: u64, roots: [(bool, str)]) -> bool {
+    if q.kinds != 0 && (q.kinds >> ix.kind(i)) & 1 == 0 { return false }
+    let flags = ix.flags(i)
+    if (q.twins && flags & TWIN == 0) || (q.damaged && flags & DAMAGED == 0) { return false }
+    if q.animated && ix.n32(i, CLIPS) == 0 { return false }
+    let have: [u64; 6] = [ix.n32(i, WIDTH).to_u64(), ix.n32(i, HEIGHT).to_u64(), ix.n32(i, TRIANGLES).to_u64(), ix.n64(i, SIZE), ix.n32(i, MILLIS).to_u64(), ix.n64(i, MTIME) / 1_000_000]
+    for k in 0..6 {
+        if have[k] < q.least[k] || have[k] > q.most[k] { return false }
+        // A limit asks for files that have the number at all.
+        if q.most[k] != std.u64.MAX && have[k] == 0 && k != 3 { return false }
+    }
+    if q.under != "" {
+        let (open, rest) = roots[ix.root(i)]
+        if !open { return false }
+        if rest != "" { let rel = ix.rel(i); if !(rel.len() > rest.len() && rel[..rest.len()].eq(rest) && rel[rest.len()] == '/') { return false } }
+    }
+    if q.ext.len() > 0 {
+        let t = ix.text(i)
+        let end = ix.name(i).1
+        let some = for e in q.ext { if end > e.len() && t[end - e.len()..end].eq(e) && t[end - e.len() - 1] == '.' { break true } } else { false }
+        if !some { return false }
+    }
+    true
+}
+
+/// The sorted matches.
+pub fn Query.run(q: Query, ix: Index, tags: Map<str, Vec<str>>) -> Hits {
+    // For each root: whether the folder can match in it, and the folder's name inside it.
+    let roots: Vec<(bool, str)> = []
+    for r in ix.roots {
+        if inside(r, q.under) { roots.push((true, "")) }
+        else if inside(q.under, r) { roots.push((true, q.under[(if r == "/" { 1 } else { r.len() + 1 })..].clone())) }
+        else { roots.push((false, "")) }
+    }
+    let marked: Map<u64, Vec<str>> = Map.new()
+    tags.for_each { path, list => if ix.locate(path) is .Some(i) { marked.insert(i, [std.text.lower(t) for t in list]) } }
+    let asked = [std.text.lower(w) for w in q.words]
+    let scored: Vec<(u64, u64)> = []
+    let rough = false
+    let wanted = [std.text.lower(t) for t in q.tags]
+    for pass in 0..2 {
+        rough = pass == 1
+        let rows: Vec<u8> = Vec.filled(256, 0u8)
+        // The longest word is the rarest. Its places in the joined texts name the only files to look at.
+        let key: str = ""
+        for w in asked { if w.len() > key.len() { key = w.clone() } }
+        let texts = ix.texts()
+        let skip = !rough && asked.len() > 0 && wanted.len() == 0
+        let (i, at) = (0u64, 0u64)
+        let extra: Vec<u64> = if skip { marked.keys() } else { [] }
+        extra.sort()
+        let e: u64 = 0
+        while i < ix.n {
+            if skip {
+                at = std.bytes.find(texts, ix.text_start(i), texts.len(), key)
+                let (lo, hi) = (i, ix.n)
+                if at < texts.len() { while lo + 1 < hi { let mid = (lo + hi) / 2; if ix.text_start(mid) <= at { lo = mid } else { hi = mid } } } else { lo = ix.n }
+                // A tag can match where the text does not.
+                while e < extra.len() && extra[e] < i { e += 1 }
+                i = if e < extra.len() { std.num.min(lo, extra[e]) } else { lo }
+                if i >= ix.n { break }
+            }
+            let one = i
+            i += 1
+            if !q.fits(ix, one, roots) { continue }
+            let own = marked.get_view(one)
+            let all = for w in wanted { if !(if own is .Some(o) { o.contains(w) } else { false }) { break false } } else { true }
+            if !all { continue }
+            let t = ix.text(one)
+            let name = ix.name(one)
+            let total: u64 = 1
+            for w in asked {
+                let s = if rough { near(t, w, name, mut rows) } else { score(t, w, name) }
+                if own is .Some(o) { for k in 0..o.len() { if o[k] == w { s = std.num.max(s, 80) } else if o[k].contains(w) { s = std.num.max(s, 40) } } }
+                if s == 0 { total = 0; break }
+                total += s
+            }
+            // Among equal matches the shorter path is usually the thing itself.
+            if total > 0 { scored.push((total * 1024 - std.num.min(t.len(), 1000), one)) }
+        }
+        if scored.len() > 0 || asked.len() == 0 { break }
+    }
+    let field: u64 = match q.sort { "size" => SIZE, "newest" => MTIME, "triangles" => TRIANGLES, "pixels" => WIDTH, "seconds" => MILLIS, _ => 0 }
+    if field != 0 {
+        for s in mut scored { s.0 = if field == SIZE || field == MTIME { ix.n64(s.1, field) } else if field == WIDTH { ix.n32(s.1, WIDTH).to_u64() * ix.n32(s.1, HEIGHT).to_u64() } else { ix.n32(s.1, field).to_u64() } }
+    }
+    let by_path = q.sort == "path" || (field == 0 && asked.len() == 0)
+    if !by_path { scored.sort_by { (a: (u64, u64), b: (u64, u64)) -> Ordering => if a.0 == b.0 { a.1.cmp(b.1) } else { b.0.cmp(a.0) } } }
+    Hits { ids: [s.1 for s in scored], rough }
+}
+
+/// Groups of exact copies, the most wasteful first. Each holds the records and the size of one copy.
+pub fn copies(ix: Index, ids: [u64]) -> Vec<(u64, Vec<u64>)> {
+    let groups: Map<(u64, u64, u64), Vec<u64>> = Map.new()
+    for i in ids { if ix.flags(i) & TWIN != 0 { groups.push_entry((ix.n64(i, HASH), ix.n64(i, HASH + 8), ix.n64(i, SIZE)), i) } }
+    let out: Vec<(u64, Vec<u64>)> = []
+    groups.for_each { k, list => if list.len() > 1 { out.push((k.2, list.clone())) } }
+    out.sort_by { (a: (u64, Vec<u64>), b: (u64, Vec<u64>)) -> Ordering => (b.0 * (b.1.len() - 1)).cmp(a.0 * (a.1.len() - 1)) }
+    out
+}

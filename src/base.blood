@@ -1,0 +1,103 @@
+/// Shared words: failures, JSON values and what kind of asset a file is.
+namespace vault
+
+/// What went wrong, in words a person or an agent can act on.
+pub struct Fault { pub code: str, pub says: str, pub hint: str = "" }
+
+pub fn text(s: str) -> std.json.Value { .Str { value: s.clone() } }
+pub fn flag(b: bool) -> std.json.Value { .Bool { value: b } }
+pub fn count(n: u64) -> std.json.Value { std.json.Value.from_u64(n) }
+pub fn list(move xs: Vec<std.json.Value>) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for x in move xs { items.push(x) }
+    .List { items }
+}
+pub fn words(xs: [str]) -> std.json.Value { list([text(x) for x in xs]) }
+/// A number with at most four decimals.
+pub fn real(x: f64) -> std.json.Value {
+    let r = (x * 10000.0).round() / 10000.0
+    if r == r.round() && r.abs() < 1.0e15 { std.json.Value.from_i64(r.to_i64()) } else { std.json.Value.from_f64(r) }
+}
+pub fn at(v: std.json.Value, key: str) -> std.json.Value { v.get(key) ?? .Null }
+pub fn word(v: std.json.Value, key: str) -> str { at(v, key).as_str() ?? "" }
+pub fn yes(v: std.json.Value, key: str) -> bool { at(v, key).as_bool() ?? false }
+pub fn number(v: std.json.Value, key: str, other: u64) -> u64 { at(v, key).as_u64() ?? other }
+pub fn strings(v: std.json.Value, key: str) -> Vec<str> { texts(at(v, key)) }
+pub fn texts(xs: std.json.Value) -> Vec<str> {
+    [(xs.at(i) ?? .Null).as_str() ?? "" for i in 0..xs.len()]
+}
+pub fn has(xs: [str], x: str) -> bool { for y in xs { if y == x { return true } }; false }
+
+@derive(Copy, Eq)
+pub enum Kind { Image, Model, Audio, Video, Shader, Code, Doc, Data, Font, Archive, Other }
+
+pub const KINDS: [str; 11] = ["image", "model", "audio", "video", "shader", "code", "doc", "data", "font", "archive", "other"]
+const EVERY: [Kind; 11] = [.Image, .Model, .Audio, .Video, .Shader, .Code, .Doc, .Data, .Font, .Archive, .Other]
+
+pub fn Kind.id(k: Kind) -> u64 {
+    match k {
+        .Image => 0, .Model => 1, .Audio => 2, .Video => 3, .Shader => 4, .Code => 5
+        .Doc => 6, .Data => 7, .Font => 8, .Archive => 9, .Other => 10
+    }
+}
+pub fn Kind.of(id: u64) -> Kind { if id < 11 { EVERY[id] } else { .Other } }
+pub fn Kind.name(k: Kind) -> str { KINDS[k.id()].clone() }
+
+/// The lower case extension without its dot, or "".
+pub fn extension(path: str) -> str {
+    let name = leaf(path)
+    let dot = name.rfind(".") ?? 0
+    if dot == 0 { "" } else { std.text.lower(name[dot + 1..]) }
+}
+pub fn leaf(path: str) -> str {
+    let cut = path.rfind("/") catch { NotFound { .. } => return path.clone() }
+    path[cut + 1..].clone()
+}
+
+/// What an extension usually holds.
+pub fn kind_of(ext: str) -> Kind {
+    match ext {
+        "png" | "jpg" | "jpeg" | "webp" | "bmp" | "tga" | "gif" | "qoi" | "ppm" | "svg" | "hdr" | "exr" | "dds" | "ktx" | "ktx2" | "tif" | "tiff" | "psd" | "ico" | "avif" => .Image
+        "glb" | "gltf" | "obj" | "fbx" | "stl" | "ply" | "dae" | "usd" | "usda" | "usdc" | "usdz" | "blend" | "3mf" | "vox" => .Model
+        "wav" | "ogg" | "oga" | "opus" | "flac" | "mp3" | "m4a" | "aac" | "aif" | "aiff" => .Audio
+        "mp4" | "webm" | "mkv" | "mov" | "avi" | "m4v" | "ogv" | "mpg" | "mpeg" => .Video
+        "wgsl" | "glsl" | "vert" | "frag" | "comp" | "geom" | "tesc" | "tese" | "hlsl" | "fx" | "metal" | "gdshader" | "shader" | "vs" | "fs" => .Shader
+        "c" | "h" | "cc" | "cpp" | "hpp" | "cs" | "rs" | "go" | "py" | "js" | "mjs" | "cjs" | "ts" | "tsx" | "jsx" | "lua" | "gd" | "blood" | "java" | "kt" | "swift" | "sh" | "bash" | "ps1" | "rb" | "php" | "zig" | "html" | "css" | "scss" | "sql" | "vue" | "svelte" | "tla" => .Code
+        "md" | "txt" | "rst" | "adoc" | "pdf" | "tex" | "org" | "rtf" => .Doc
+        "json" | "jsonl" | "toml" | "yaml" | "yml" | "xml" | "csv" | "tsv" | "ini" | "cfg" | "tscn" | "tres" | "import" | "mtl" | "atlas" | "lock" => .Data
+        "ttf" | "otf" | "woff" | "woff2" => .Font
+        "zip" | "tar" | "gz" | "tgz" | "xz" | "zst" | "7z" | "rar" | "bz2" | "pck" | "pak" => .Archive
+        _ => .Other
+    }
+}
+/// Build output that nobody looks for. Left out unless a root asks for everything.
+pub fn noise(ext: str) -> bool {
+    match ext { "o" | "a" | "so" | "d" | "rlib" | "rmeta" | "pyc" | "pyo" | "class" | "obj~" | "pdb" | "ilk" | "exe" | "dll" | "dylib" | "tmp" | "swp" | "bak" | "blend1" => true, _ => false }
+}
+pub fn textual(k: Kind, ext: str) -> bool {
+    (k is .Shader | .Code | .Data) || (k is .Doc && ext != "pdf") || ext == "svg"
+}
+
+/// 1536 becomes "1.5 KB".
+pub fn human(bytes: u64) -> str {
+    let units: [str; 5] = ["B", "KB", "MB", "GB", "TB"]
+    let x = bytes.to_f64()
+    let u: u64 = 0
+    while x >= 1024.0 && u < 4 { x /= 1024.0; u += 1 }
+    if u == 0 || x >= 100.0 { "${x.round().to_u64()} ${units[u]}" } else { "${tenths(x)} ${units[u]}" }
+}
+/// One decimal.
+pub fn tenths(x: f64) -> str {
+    let n = (x.max(0.0) * 10.0).round().to_u64()
+    if n % 10 == 0 { "${n / 10}" } else { "${n / 10}.${n % 10}" }
+}
+/// 12044 becomes "12,044".
+pub fn grouped(n: u64) -> str {
+    let s = "$n"
+    let out: str = ""
+    for i in 0..s.len() {
+        if i > 0 && (s.len() - i) % 3 == 0 { out.push(",") }
+        out.push(s[i..i + 1])
+    }
+    out
+}

@@ -1,0 +1,228 @@
+/// Bringing the index up to date. Folders are listed and compared by size and times; only new and
+/// changed files are opened. Nothing in an indexed folder is written, locked or created.
+namespace vault
+
+/// What a refresh did.
+pub struct Report {
+    pub files: u64 = 0
+    pub added: u64 = 0, pub changed: u64 = 0, pub removed: u64 = 0
+    pub hashed: u64 = 0
+    pub damaged: u64 = 0
+    /// Links whose target is indexed anyway, that leave the root, or that lead nowhere.
+    pub links_inside: u64 = 0, pub links_outside: u64 = 0, pub links_broken: u64 = 0
+    /// Folders that could not be read, and roots that are gone for now.
+    pub unreadable: Vec<str> = []
+    pub away: Vec<str> = []
+    pub millis: u64 = 0
+}
+
+priv fn found_order(a: Found, b: Found) -> Ordering {
+    if a.root != b.root { return a.root.cmp(b.root) }
+    std.bytes.cmp(a.rel, b.rel)
+}
+
+/// Every file of one root, unsorted. Links to folders are walked as if they were folders, once each.
+priv fn list_root(id: u32, r: Root, p: Place, mut out: Vec<Found>, mut rep: Report) needs { std.sys.Fs, std.tasks.Tasks } {
+    let real = std.sys.Fs.resolve(r.path) catch { std.sys.IoError { .. } => r.path.clone() }
+    let globs: Vec<walk.Glob> = []
+    for g in r.ignore { globs.push(walk.Glob.parse(g)) }
+    // (folder on disk, its name inside the root)
+    let open: Vec<(str, str)> = [(real.clone(), "")]
+    let been: Set<(u64, u64)> = Set.new()
+    while (try open.pop()).ok() is .Some(next) {
+        let (dir, under) = next
+        let o = walk.Options.new([dir.clone()])
+        o.hidden = r.hidden
+        o.sorted = false
+        o.excludes = globs.clone()
+        o.gitignore = if r.gitignore { .Always } else { .Never }
+        // A folder means the same on every machine: the user's own git settings do not count.
+        o.ignore = walk.IgnoreOptions { no_ignore_global: true, no_ignore_parent: true }
+        let w = walk.Walk.new(o)
+        let batch: Vec<(str, str)> = []
+        while w.next() is .Some(e) {
+            let name = if under == "" { e.rel.clone() } else { "$under/${e.rel}" }
+            if e.kind is .File {
+                if !r.noise && noise(extension(e.name)) { continue }
+                if inside(e.path, p.data) || inside(e.path, p.cache) { continue }
+                batch.push((e.path.clone(), name))
+            } else if e.kind is .Symlink {
+                let to = std.sys.Fs.resolve(e.path) catch { std.sys.IoError { .. } => { rep.links_broken += 1; continue } }
+                let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(e.path)) catch { std.sys.IoError { .. } => { rep.links_broken += 1; continue } }
+                if inside(to, real) { rep.links_inside += 1; continue }
+                if !r.follow { rep.links_outside += 1; continue }
+                if st.kind is .Dir {
+                    // One visit for each folder, and none for a folder above the root, so loops end.
+                    if !inside(real, to) && been.insert((st.dev, st.inode)) { open.push((to, name)) }
+                } else if st.kind is .File && !(!r.noise && noise(extension(e.name))) {
+                    out.push(Found { root: id, rel: name, path: joined(r.path, name), size: st.len, mtime: st.modified.ns, ctime: st.changed.ns, ino: st.inode, dev: st.dev, linked: true })
+                }
+            }
+        }
+        for e in w.all_errors() { rep.unreadable.push(e.clone()) }
+        let linked = under != ""
+        let stats = std.tasks.par_map_dynamic(batch, 64) { f => (try std.sys.Fs.stat(f.0)).ok() }
+        for i in 0..batch.len() {
+            // Gone since the walk, or not to be looked at. (The walk leaves out names that are not UTF-8.)
+            let .Some(st) = stats[i] else { rep.unreadable.push(batch[i].0.clone()); continue }
+            if !(st.kind is .File) { continue }
+            out.push(Found { root: id, rel: batch[i].1.clone(), path: joined(r.path, batch[i].1), size: st.len, mtime: st.modified.ns, ctime: st.changed.ns, ino: st.inode, dev: st.dev, linked })
+        }
+    }
+}
+
+/// The first half of a file's BLAKE3 hash, or none when it cannot be read whole.
+pub fn hash_file(path: str) -> Option<[u8; 16]> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlock) catch { std.sys.IoError { .. } => return .None }
+    let h = std.hash.Blake3.new()
+    let part = std.bytes.Bytes.with_capacity(1048576)
+    let (at, good) = (0u64, true)
+    loop {
+        part.clear()
+        let n = std.sys.Fs.read_at(fd, at, 1048576, mut part) catch { std.sys.IoError { .. } => { good = false; 0 } }
+        if n == 0 { break }
+        h.update(part.view_of())
+        at += n
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if !good { return .None }
+    let full = h.finish()
+    let out: [u8; 16] = [0; 16]
+    for k in 0..16 { out[k] = full[k] }
+    .Some(out)
+}
+
+/// Finds exact copies. Only files that share their size with another one are read.
+priv fn find_twins(mut w: Builder, roots: [str], mut rep: Report) needs { std.sys.Fs, std.tasks.Tasks } {
+    let sizes: Vec<(u64, u64)> = []
+    for i in 0..w.n { let s = w.n64(i, SIZE); if s > 0 { sizes.push((s, i)) } }
+    sizes.sort()
+    let todo: Vec<(u64, str)> = []
+    let runs: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    for k in 1..=sizes.len() {
+        if k < sizes.len() && sizes[k].0 == sizes[from].0 { continue }
+        if k - from > 1 {
+            runs.push((from, k))
+            for q in from..k { let i = sizes[q].1; if w.flags(i) & HASHED == 0 { todo.push((i, joined(roots[w.root(i)], w.rel(i)))) } }
+        }
+        from = k
+    }
+    let hashes = std.tasks.par_map_dynamic(todo, 4) { t => hash_file(t.1) }
+    for k in 0..todo.len() {
+        let i = todo[k].0
+        if hashes[k] is .Some(h) { w.set_hash(i, h); w.set_flags(i, w.flags(i) | HASHED); rep.hashed += 1 }
+    }
+    for i in 0..w.n { w.set_flags(i, w.flags(i) & (255 - TWIN)) }
+    for run in runs {
+        let first: Map<(u64, u64), u64> = Map.new()
+        let files: Set<(u64, u64)> = Set.new()
+        for q in run.0..run.1 {
+            let i = sizes[q].1
+            if w.flags(i) & HASHED == 0 { continue }
+            // More names of one file are no copies. The first name stands for all of them.
+            if !files.insert((w.n64(i, INO), w.n64(i, DEV))) { continue }
+            let h = (w.n64(i, HASH), w.n64(i, HASH + 8))
+            if first.lookup(h) is .Some(other) {
+                w.set_flags(i, w.flags(i) | TWIN)
+                w.set_flags(other, w.flags(other) | TWIN)
+            } else { first.insert(h, i) }
+        }
+    }
+}
+
+/// Refreshes the index of all roots. The caller holds the vault.
+pub fn refresh(p: Place, s: State) -> Report needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { Fault } {
+    let began = std.sys.Clock.now()
+    let rep = Report {}
+    let old = Index.open(p)
+    let done = try refresh_from(p, s, old, mut rep)
+    Index.close(move old)
+    done?
+    rep.millis = (std.sys.Clock.now() - began) / 1_000_000
+    write_private("${p.cache}/last.json", pretty(rep.json(std.sys.Clock.wall().ns / 1_000_000_000)))?
+    rep
+}
+
+priv fn refresh_from(p: Place, s: State, old: Index, mut rep: Report) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { Fault } {
+    let found: Vec<Found> = []
+    let away: Vec<bool> = []
+    // Where each root was in the old index.
+    let before: Vec<u64> = []
+    for r in 0..s.roots.len() {
+        let root = s.roots[r]
+        let gone = !(if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(root.path))).ok() is .Some(st) { st.kind is .Dir } else { false })
+        away.push(gone)
+        if gone { rep.away.push(root.path.clone()) } else { list_root(r.to_u32(), root, p, mut found, mut rep) }
+        before.push(for i in 0..old.roots.len() { if old.roots[i] == root.path { break i } } else { old.roots.len() })
+    }
+    found.sort_by { (a: Found, b: Found) -> Ordering => found_order(a, b) }
+    // For each file its old record, if nothing about it changed.
+    let same: Vec<Option<u64>> = []
+    let fresh: Vec<u64> = []
+    let (known, kept) = (0u64, 0u64)
+    let hint: u64 = 0
+    for i in 0..found.len() {
+        let f = found[i]
+        let was = before[f.root.to_u64()]
+        // Both lists are sorted, so the next old record is nearly always the right one.
+        let hit: Option<u64> = if hint < old.n && old.root(hint) == was && old.rel(hint).eq(f.rel) { .Some(hint) } else if was < old.roots.len() { old.find(was, f.rel) } else { .None }
+        let good = false
+        if hit is .Some(o) {
+            known += 1
+            hint = o + 1
+            good = old.n64(o, SIZE) == f.size && old.n64(o, MTIME) == f.mtime.to_u64() && old.n64(o, CTIME) == f.ctime.to_u64() && old.n64(o, INO) == f.ino && old.n64(o, DEV) == f.dev
+        }
+        same.push(if good { hit } else { .None })
+        if good { kept += 1 } else { fresh.push(i) }
+    }
+    rep.changed = known - kept
+    rep.added = found.len() - known
+    // A root that is away, such as an unmounted disk, keeps its records.
+    let stay: u64 = 0
+    for r in 0..s.roots.len() { if away[r] { for o in 0..old.n { if old.root(o) == before[r] { stay += 1 } } } }
+    rep.removed = old.n - known - stay
+    rep.files = found.len() + stay
+    let paths = [r.path.clone() for r in s.roots]
+    let moved_roots = paths.len() != old.roots.len() || (for r in 0..before.len() { if before[r] != r { break true } } else { false })
+    if fresh.len() == 0 && rep.removed == 0 && !moved_roots && (std.sys.Fs.exists(p.index()) ?? false) {
+        for o in 0..old.n { if old.flags(o) & DAMAGED != 0 { rep.damaged += 1 } }
+        return
+    }
+    let facts = std.tasks.par_map_dynamic(fresh, 4) { i => learn(found[i], paths[found[i].root.to_u64()]) }
+    let w = Builder.new()
+    let (next, at) = (0u64, 0u64)
+    for r in 0..s.roots.len() {
+        if away[r] {
+            for o in 0..old.n { if old.root(o) == before[r] { w.keep(old, o, r.to_u32()) } }
+            continue
+        }
+        while at < found.len() && found[at].root.to_u64() == r {
+            if same[at] is .Some(o) { w.keep(old, o, r.to_u32()) } else { w.push(found[at], facts[next]); next += 1 }
+            at += 1
+        }
+    }
+    find_twins(mut w, paths, mut rep)
+    for i in 0..w.n { if w.flags(i) & DAMAGED != 0 { rep.damaged += 1 } }
+    w.save(p, paths, std.sys.Clock.wall().ns / 1_000_000)?
+}
+
+pub fn Report.json(r: Report, when: i64) -> std.json.Value {
+    let o = std.json.object()
+    o.push("at", std.json.Value.from_i64(when))
+    o.push("files", count(r.files))
+    o.push("added", count(r.added))
+    o.push("changed", count(r.changed))
+    o.push("removed", count(r.removed))
+    o.push("hashed", count(r.hashed))
+    o.push("damaged", count(r.damaged))
+    let l = std.json.object()
+    l.push("inside", count(r.links_inside))
+    l.push("outside", count(r.links_outside))
+    l.push("broken", count(r.links_broken))
+    o.push("links_skipped", l.finish())
+    if r.unreadable.len() > 0 { o.push("unreadable", words(r.unreadable.view_of()[..std.num.min(r.unreadable.len(), 20)])) }
+    if r.away.len() > 0 { o.push("roots_missing", words(r.away)) }
+    o.push("ms", count(r.millis))
+    o.finish()
+}
