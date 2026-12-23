@@ -4,6 +4,8 @@ Documentation=https://github.com/machillef/blood-vault
 
 [Service]
 Type=oneshot
+# The usage record is about people and agents. Timer runs would drown them; the journal has these.
+Environment=BLOOD_VAULT_NO_LOG=1
 ExecStart=%h/.local/bin/blood-vault refresh
 # Stay out of the way of real work.
 Nice=15

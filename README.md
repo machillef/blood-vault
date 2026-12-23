@@ -36,6 +36,7 @@ blood-vault contact-sheet trees --out trees.png
 blood-vault duplicates
 blood-vault tag props/crate.glb --add wood,done
 blood-vault refresh                               # opens only new and changed files
+blood-vault usage --days 7                        # which commands ran, how long they took, how they failed
 ```
 
 `blood-vault COMMAND --help` lists every argument. Answers are JSON; `search` and `duplicates` print lines unless `--json` is given.
@@ -68,8 +69,19 @@ systemctl --user enable --now blood-vault-refresh.timer
 |---|---|
 | Folders, their options, tags | `$XDG_DATA_HOME/blood-vault/vault.json` |
 | Index, cached pictures (512 MB at most after a refresh) | `$XDG_CACHE_HOME/blood-vault/` |
+| Usage record | `$XDG_STATE_HOME/blood-vault/usage.jsonl` |
 
-`BLOOD_VAULT_HOME` puts both in one folder. Folders have mode 0700 and files 0600. The cache can be deleted at any time; `refresh` builds it again.
+`BLOOD_VAULT_HOME` puts the first two in one folder. Folders have mode 0700 and files 0600. The cache can be deleted at any time; `refresh` builds it again.
+
+### The usage record
+
+Every command, from the command line or through MCP, adds one line that stays on this machine:
+
+```json
+{"ts":1700000000123,"tool":"blood-vault","surface":"mcp","cmd":"search","ms":2,"ok":true,"err":"","count":14}
+```
+
+`err` is a code such as `no_asset` or `bad_argument`, and `count` the number of matches or files, 0 for commands without one. Paths, search words, tags and unknown command names are never written. `usage` adds the lines up. `BLOOD_VAULT_NO_LOG=1` turns the record off, as the timer's service does, and `BLOOD_VAULT_LOG_FILE` names another file. A record that cannot be written never stops a command. Nothing trims it: a thousand calls take about 120 KB, and it can be deleted at any time.
 
 ## Speed
 
@@ -103,7 +115,7 @@ BLOOD_PKG=fixtures ./blood.sh build fixtures.main -o ../build/fixtures
 python3 tests/run.py                              # the program against computed files
 ```
 
-`tests/run.py` covers damaged files (960 with random damage), link loops, copies, filters, private modes, a damaged index, small models that name large files, edits that keep size and time, pictures aimed at sources through links, commands at the same time, equal answers from the command line and MCP, and that no source file changes in content, mode, owner or times other than the time of last access.
+`tests/run.py` covers damaged files (960 with random damage), link loops, copies, filters, private modes, a damaged index, small models that name large files, edits that keep size and time, pictures aimed at sources through links, commands at the same time, what the usage record holds and that it never gets in the way, equal answers from the command line and MCP, and that no source file changes in content, mode, owner or times other than the time of last access.
 
 ## Limits
 

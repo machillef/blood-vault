@@ -19,6 +19,8 @@ const NOTES: str = """
     Lists take commas: --kind image,model. Failures go to stderr and exit with 1.
     The vault lives in $$XDG_DATA_HOME/blood-vault (folders and tags) and $$XDG_CACHE_HOME/blood-vault
     (index and pictures), or all in $$BLOOD_VAULT_HOME.
+    Each command adds a line to $$XDG_STATE_HOME/blood-vault/usage.jsonl: its name, time and outcome, never
+    paths, words or tags. $$BLOOD_VAULT_LOG_FILE names another file, $$BLOOD_VAULT_NO_LOG=1 turns it off.
 
     """
 
@@ -42,11 +44,10 @@ priv fn command(args: [str]) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.F
     let json = has(args, "--json")
     try {
         let name = if args[0] == "help" { args[1].clone() } else { args[0].clone() }
-        let t = tool(name)?
-        if args[0] == "help" || has(args, "--help") || has(args, "-h") { return say(help(t), 0) }
+        if args[0] == "help" || has(args, "--help") || has(args, "-h") { return say(help(tool(name)?), 0) }
         let given: Vec<str> = []
         for i in 1..args.len() { if args[i] != "--json" { given.push(args[i].clone()) } }
-        let reply = run(name, read_args(t, given)?)?
+        let reply = run("cli", name, .Line(given))?
         let lines = !json && (name == "search" || name == "duplicates")
         say(if lines { plain(name, reply.data) } else { pretty(reply.data) }, 0)
     } catch { Fault { code, says, hint } => {
