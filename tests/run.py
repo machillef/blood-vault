@@ -686,7 +686,8 @@ def wav_codings(b):
         v = (step * 2 + 1 + (32 if chord else 0)) * 8 * 2 ** max(chord - 1, 0) if a else ((step * 2 + 33) * 2 ** chord - 33) * 4
         return v if bool(x & 128) == a else -v
 
-    body = bytes(random.Random(3).randrange(256) for _ in range(4000))
+    rnd = random.Random(3)
+    body = bytes(rnd.randrange(256) for _ in range(4000))
     same = {}
     for name, tag in (("alaw", 6), ("ulaw", 7)):
         pcm = [g711(x, tag == 6) for x in body]
