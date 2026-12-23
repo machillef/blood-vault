@@ -7,7 +7,7 @@
 
 Every test has its own copy of the files and its own vault, so all of them run at the same time.
 """
-import base64, concurrent.futures, contextlib, hashlib, json, os, random, shutil, stat, struct, subprocess, sys, tempfile, time, traceback
+import base64, concurrent.futures, fcntl, hashlib, json, os, random, resource, shutil, stat, struct, subprocess, sys, tempfile, time, traceback
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
@@ -473,6 +473,268 @@ def video_through_ffprobe(b):
     b.ask("refresh")
     got = b.ask("inspect", "clip.mp4")
     assert (got["width"], got["height"], got["seconds"], got["sample_rate"]) == (1280, 720, 12.5, 48000), got
+
+
+def gltf(positions=3, **more):
+    """A document with one triangle mesh; `more` replaces or adds parts."""
+    return {"asset": {"version": "2.0"}, "scenes": [{"nodes": [0]}], "nodes": [{"mesh": 0}],
+            "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+            "accessors": [{"bufferView": 0, "componentType": 5126, "count": positions, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0]}],
+            "bufferViews": [{"buffer": 0, "byteLength": positions * 12}], "buffers": [{"uri": "a.bin", "byteLength": positions * 12}]} | more
+
+
+def triangle(*corners): return b"".join(struct.pack("<3f", *c) for c in corners)
+
+
+def shown(b, path, *more):
+    got = b.ask("preview", path, "--size", 96, *more)
+    return open(got["picture"], "rb").read(), got.get("not_drawn", ""), got["picture"]
+
+
+def peak(b, *args):
+    """The answer of a command and its peak memory in MB. A limit keeps a failure from taking the machine down."""
+    p = subprocess.Popen([VAULT, *map(str, args)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=b.env, preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_AS, (4 << 30, 4 << 30)))
+    out = p.stdout.read()
+    _, code, used = os.wait4(p.pid, 0)
+    p.returncode = code
+    assert code == 0, (args, code, p.stderr.read()[-300:])
+    return json.loads(out), used.ru_maxrss / 1024
+
+
+@test
+def small_models_cannot_fill_the_memory(b):
+    pit = b.dir / "pit"
+    pit.mkdir()
+    # One file of 8 MB under many names.
+    with open(pit / "big.bin", "wb") as f:
+        f.write(triangle((0, 0, 0), (1, 0, 0), (0, 1, 0)))
+        f.truncate(8 << 20)
+    names = ["big.bin", "./big.bin", "../pit/big.bin", "%62ig.bin"]
+    turned = {"nodes": [{"mesh": 0, "rotation": [0, 0.3827, 0, 0.9239]}]}
+    (pit / "same.gltf").write_text(json.dumps(gltf(buffers=[{"uri": names[i % 4], "byteLength": 8 << 20} for i in range(120)], **turned)))
+    # Files that are large together, with holes, so they take no room on disk.
+    for i in range(4):
+        with open(pit / f"huge{i}.bin", "wb") as f: f.truncate(200 << 20)
+    (pit / "sum.gltf").write_text(json.dumps(gltf(buffers=[{"uri": f"huge{i}.bin", "byteLength": 200 << 20} for i in range(4)], **turned)))
+    # One large texture for many materials.
+    shutil.copy(b.art / "textures/bricks.png", pit / "t.png")
+    art = {"images": [{"uri": "t.png"}], "textures": [{"source": 0}] * 400, "materials": [{"pbrMetallicRoughness": {"baseColorTexture": {"index": i}}} for i in range(400)]}
+    (pit / "art.gltf").write_text(json.dumps(gltf(buffers=[{"uri": "big.bin", "byteLength": 36}], **art)))
+    (pit / "art.mtl").write_text("".join(f"newmtl m{i}\nmap_Kd t.png\n" for i in range(400)))
+    (pit / "art.obj").write_text("mtllib art.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\n" + "".join(f"usemtl m{i}\nf 1 2 3\n" for i in range(400)))
+    _, mb = peak(b, "scan", pit)
+    assert mb < 200, mb
+    for name, words in (("same.gltf", ""), ("sum.gltf", "memory"), ("art.gltf", ""), ("art.obj", "")):
+        got, mb = peak(b, "preview", pit / name, "--size", 64)
+        assert words in got.get("not_drawn", "") and bool(words) == ("not_drawn" in got) and mb < 120, (name, mb, got)
+    # One mesh in many places.
+    many = gltf(100_000, nodes=[{"mesh": 0}] * 5000, scenes=[{"nodes": list(range(5000))}], buffers=[{"uri": "big.bin", "byteLength": 8 << 20}])
+    (pit / "crowd.gltf").write_text(json.dumps(many))
+    b.ask("refresh")
+    got, mb = peak(b, "preview", pit / "crowd.gltf", "--size", 64)
+    assert "memory" in got["not_drawn"] and mb < 1500, (mb, got)
+
+
+@test
+def pictures_never_land_in_followed_sources(b):
+    far, other = b.dir / "outside", b.dir / "elsewhere"
+    for d in (far / "sub", far / "empty", other): d.mkdir(parents=True)
+    png = b.art / "sprites/hero.png"
+    for p in (far / "source.png", far / "sub/deep.png", other / "more.png", b.dir / "single.png"): shutil.copy(png, p)
+    (b.art / "far").symlink_to(far)
+    (b.art / "one.png").symlink_to(b.dir / "single.png")
+    (far / "nested").symlink_to(other)
+    os.link(png, b.dir / "hard.png")
+    b.ask("scan", b.art, "--follow")
+    assert {"far/source.png", "far/sub/deep.png", "far/nested/more.png", "one.png"} <= set(b.names())
+    before = [snapshot(d) for d in (b.art, far, other)], (b.dir / "single.png").read_bytes()
+    for out in (b.art / "far/source.png", far / "source.png", b.art / "far/new.png", far / "sub/new.png", far / "empty/new.png", far / "nested/more.png",
+                other / "more.png", other / "new.png", b.art / "one.png", b.dir / "single.png", b.dir / "hard.png"):
+        assert "indexed" in b.fails("preview", "models/crate.glb", "--size", 64, "--out", out), out
+        assert "indexed" in b.fails("contact-sheet", "--limit", 2, "--cell", 64, "--out", out), out
+    assert ([snapshot(d) for d in (b.art, far, other)], (b.dir / "single.png").read_bytes()) == before
+    # A place beside them is fine.
+    b.ask("preview", "models/crate.glb", "--size", 64, "--out", b.dir / "mine.png")
+    b.ask("preview", "models/crate.glb", "--size", 64, "--out", b.dir / "mine.png")
+
+
+@test
+def refresh_reads_its_folders_under_the_lock(b):
+    """Else a scan that ends in between loses its folder from the index."""
+    b.ask("scan", b.art)
+    state = b.dir / "vault/vault.json"
+    body = state.read_bytes()
+    state.unlink()
+    # Reading a pipe waits for its writer, so the refresh stops right where it reads the folders.
+    os.mkfifo(state)
+    late = subprocess.Popen([VAULT, "refresh"], env=b.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        for _ in range(2000):
+            try: pipe = os.open(state, os.O_WRONLY | os.O_NONBLOCK); break
+            except OSError: time.sleep(0.005)
+        with open(b.dir / "vault/lock") as lock:
+            try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB); free = True
+            except BlockingIOError: free = False
+        os.write(pipe, body)
+        os.close(pipe)
+        out, err = late.communicate(timeout=20)
+    finally:
+        late.kill()
+    assert not free and late.returncode == 0, (free, late.returncode, out, err)
+
+
+@test
+def many_tags(b):
+    b.ask("scan", b.art)
+    state = b.dir / "vault/vault.json"
+    v = json.loads(state.read_text())
+    v["tags"] = {f"/no/such/{i}": ["x"] for i in range(40_000)}
+    state.write_text(json.dumps(v))
+    start = time.time()
+    assert b.ask("search", "robot")["total"] == 1
+    assert time.time() - start < 1.5
+
+
+@test
+def edits_of_named_files_redraw_a_model(b):
+    pit = b.dir / "pit"
+    pit.mkdir()
+    flat, tall = triangle((0, 0, 0), (1, 0, 0), (0, 1, 0)), triangle((0, 0, 0), (1, 0, 0), (0, 3, 0))
+    bricks, plate = (b.art / "textures/bricks.png").read_bytes(), (b.art / "textures/plate.png").read_bytes()
+    (pit / "a.bin").write_bytes(flat)
+    (pit / "t.png").write_bytes(bricks)
+    (pit / "m.gltf").write_text(json.dumps(gltf(images=[{"uri": "t.png"}], textures=[{"source": 0}], materials=[{"pbrMetallicRoughness": {"baseColorTexture": {"index": 0}}}],
+                                               meshes=[{"primitives": [{"attributes": {"POSITION": 0}, "material": 0}]}])))
+    (pit / "m.mtl").write_text("newmtl a\nKd 1 0 0\n")
+    (pit / "u.png").write_bytes(bricks)
+    (pit / "o.obj").write_text("mtllib m.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 0 1\nusemtl a\nf 1/1 2/2 3/3\n")
+    b.ask("scan", pit)
+    sheet = lambda: open(b.ask("contact-sheet", "--kind", "model", "--cell", 64)["picture"], "rb").read()
+
+    def edit(model, name, body):
+        first, says, path = shown(b, pit / model)
+        assert shown(b, pit / model)[2] == path, "an unchanged model comes from the cache"
+        before = sheet()
+        if body is None: (pit / name).unlink()
+        else: (pit / name).write_bytes(body)
+        now = shown(b, pit / model)
+        assert now[0] != first and sheet() != before, (model, name, now[1])
+        return now
+
+    edit("m.gltf", "a.bin", tall)
+    edit("m.gltf", "t.png", plate)
+    assert edit("m.gltf", "a.bin", None)[1]
+    assert not edit("m.gltf", "a.bin", flat)[1]
+    edit("o.obj", "m.mtl", b"newmtl a\nKd 0 0 1\n")
+    # The new material file names a picture, which is then watched too.
+    edit("o.obj", "m.mtl", b"newmtl a\nmap_Kd u.png\n")
+    edit("o.obj", "u.png", plate)
+    edit("o.obj", "u.png", None)
+
+
+@test
+def edits_that_keep_size_and_time_are_drawn(b):
+    def tga(shade): return bytes([0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8, 0, 8, 0, 24, 32]) + bytes([shade]) * 192
+
+    p = b.art / "sprites/tone.tga"
+    p.write_bytes(tga(40))
+    b.ask("scan", b.art)
+    sheet = lambda: open(b.ask("contact-sheet", "tone", "--cell", 64)["picture"], "rb").read()
+    first, one, s = shown(b, p)[0], sheet(), p.stat()
+    p.write_bytes(tga(200))
+    os.utime(p, ns=(s.st_atime_ns, s.st_mtime_ns))
+    assert (p.stat().st_size, p.stat().st_mtime_ns) == (s.st_size, s.st_mtime_ns)
+    # Both before the index knows of it and after.
+    second, two = shown(b, p)[0], sheet()
+    assert second != first and two != one
+    b.ask("refresh")
+    assert shown(b, p)[0] == second and sheet() == two
+
+
+@test
+def hard_links_are_no_copies(b):
+    pit = b.dir / "pit"
+    pit.mkdir()
+    for n in ("a.bin", "b.bin"): (pit / n).write_bytes(b"x" * 1000)
+    os.link(pit / "b.bin", pit / "c.bin")
+    os.link(pit / "a.bin", pit / "d.bin")
+    os.link(pit / "b.bin", pit / "e.bin")
+    b.ask("scan", pit)
+    got = b.ask("duplicates")
+    assert (got["total"], got["wasted"]) == (1, 1000) and [os.path.basename(p) for p in got["groups"][0]["paths"]] == ["a.bin", "b.bin"], got
+    assert b.ask("stats")["duplicates"] == {"groups": 1, "wasted": 1000}
+    (pit / "a.bin").unlink()
+    (pit / "d.bin").unlink()
+    b.ask("refresh")
+    assert b.ask("duplicates")["total"] == 0
+
+
+@test
+def wav_codings(b):
+    pit = b.dir / "pit"
+    pit.mkdir()
+
+    def wav(name, tag, bits, frame, data, extra=b"", fact=None, rate=8000):
+        fmt = struct.pack("<HHIIHH", tag, 1, rate, rate * frame, frame, bits) + extra
+        parts = b"WAVEfmt " + struct.pack("<I", len(fmt)) + fmt + (b"fact" + struct.pack("<II", 4, fact) if fact else b"") + b"data" + struct.pack("<I", len(data)) + data
+        (pit / name).write_bytes(b"RIFF" + struct.pack("<I", len(parts)) + parts)
+
+    def g711(x, a):
+        # The definition, written apart from the program: chord, step and sign.
+        x ^= 0x55 if a else 0xFF
+        chord, step = x >> 4 & 7, x & 15
+        v = (step * 2 + 1 + (32 if chord else 0)) * 8 * 2 ** max(chord - 1, 0) if a else ((step * 2 + 33) * 2 ** chord - 33) * 4
+        return v if bool(x & 128) == a else -v
+
+    body = bytes(random.Random(3).randrange(256) for _ in range(4000))
+    same = {}
+    for name, tag in (("alaw", 6), ("ulaw", 7)):
+        pcm = [g711(x, tag == 6) for x in body]
+        wav(f"{name}.wav", tag, 8, 1, body, fact=4000)
+        wav(f"{name}_pcm.wav", 1, 16, 2, struct.pack("<4000h", *pcm))
+        same[f"{name}.wav"] = f"{name}_pcm.wav"
+    tail = b"\0\0\0\0\x10\0\x80\0\0\xaa\0\x38\x9b\x71"
+    long = lambda tag: struct.pack("<HHIH", 22, 16, 4, tag) + tail
+    wav("long.wav", 65534, 16, 2, struct.pack("<4000h", *pcm), long(1))
+    wav("long_law.wav", 65534, 8, 1, body, long(7))
+    wav("double.wav", 3, 64, 8, struct.pack("<4000d", *(v / 32768 for v in pcm)))
+    same |= {n: "ulaw_pcm.wav" for n in ("long.wav", "long_law.wav", "double.wav")}
+    wav("adpcm.wav", 17, 4, 256, body, struct.pack("<HH", 2, 505), fact=16000)
+    wav("mystery.wav", 2, 4, 256, body)
+    wav("long_other.wav", 65534, 16, 2, body, long(1)[:-1] + b"?")
+    b.ask("scan", pit)
+    assert b.names("--damaged") == []
+    for name, plain in same.items():
+        assert b.ask("inspect", pit / name)["seconds"] == 0.5, name
+        assert shown(b, pit / name)[:2] == shown(b, pit / plain)[:2] == (shown(b, pit / plain)[0], ""), name
+    for name, seconds in (("adpcm.wav", 2), ("mystery.wav", None), ("long_other.wav", None)):
+        got = b.ask("inspect", pit / name)
+        assert got.get("seconds") == seconds and got["sample_rate"] == 8000 and "not supported" in got["note"], got
+        assert "not supported" in shown(b, pit / name)[1]
+
+
+@test
+def tga_corners_and_palettes(b):
+    pit = b.dir / "pit"
+    pit.mkdir()
+    rnd = random.Random(4)
+    w, h = 6, 5
+    colors = [bytes(rnd.randrange(256) for _ in range(3)) for _ in range(7)]
+    grid = [[rnd.randrange(7) for _ in range(w)] for _ in range(h)]
+
+    def head(kind, bits, corner, start=0, n=0): return struct.pack("<BBBHHBHHHHBB", 0, n > 0, kind, start, n, 24 if n else 0, 0, 0, w, h, bits, corner)
+
+    for corner in (0, 16, 32, 48):
+        rows = [r[::-1] if corner & 16 else r for r in (grid if corner & 32 else grid[::-1])]
+        flat = [x for r in rows for x in r]
+        (pit / f"plain{corner}.tga").write_bytes(head(2, 24, corner) + b"".join(colors[x] for x in flat))
+        for start in (0, 9, 249):
+            (pit / f"map{corner}_{start}.tga").write_bytes(head(1, 8, corner, start, 7) + b"".join(colors) + bytes(x + start for x in flat))
+            (pit / f"rle{corner}_{start}.tga").write_bytes(head(9, 8, corner, start, 7) + b"".join(colors) + b"".join(bytes([128, x + start]) for x in flat))
+    b.ask("scan", pit)
+    want = shown(b, pit / "plain32.tga")[0]
+    wrong = [p.name for p in sorted(pit.iterdir()) if shown(b, p)[:2] != (want, "")]
+    assert not wrong, wrong
 
 
 def fuzz(b, seed):

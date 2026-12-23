@@ -15,7 +15,7 @@ pub fn run(name: str, v: std.json.Value) -> Reply needs { std.sys.Fs, std.sys.En
     let p = place()?
     match name {
         "scan" => Reply { data: scan(p, v)? }
-        "refresh" => Reply { data: update(p, State.load(p)?)? }
+        "refresh" => Reply { data: update(p)? }
         "tag" => Reply { data: tag(p, v)? }
         _ => {
             let s = State.load(p)?
@@ -37,10 +37,12 @@ pub fn run(name: str, v: std.json.Value) -> Reply needs { std.sys.Fs, std.sys.En
     }
 }
 
-priv fn update(p: Place, s: State) -> std.json.Value needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { Fault } {
-    if s.roots.len() == 0 { fail Fault { code: "no_roots", says: "the vault has no folders yet", hint: "Add one: scan with roots." } }
+priv fn update(p: Place) -> std.json.Value needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { Fault } {
     let held = hold(p, false)?
     defer std.sys.Fs.close_quiet(move held)
+    // Only now, or a scan that ends in between would lose its folders from the index.
+    let s = State.load(p)?
+    if s.roots.len() == 0 { fail Fault { code: "no_roots", says: "the vault has no folders yet", hint: "Add one: scan with roots." } }
     let r = refresh(p, s)?
     prune(p, CACHE_MOST)
     r.json(std.sys.Clock.wall().ns / 1_000_000_000)
@@ -206,7 +208,7 @@ priv fn current(ix: Index, i: u64) -> (Asset, bool) needs { std.sys.Fs, std.sys.
     if st.len == a.size && st.modified.ns == a.mtime && st.changed.ns == ix.n64(i, CTIME).to_i64() { return (a, false) }
     let f = Found { root: a.root, rel: a.rel.clone(), path: a.path.clone(), size: st.len, mtime: st.modified.ns, ctime: st.changed.ns, ino: st.inode, dev: st.dev, linked: a.facts.flags & LINKED != 0 }
     let facts = learn(f, ix.roots[a.root.to_u64()])
-    (Asset { root: a.root, path: a.path.clone(), rel: a.rel.clone(), size: st.len, mtime: st.modified.ns, hash: "", facts }, true)
+    (Asset { root: a.root, path: a.path.clone(), rel: a.rel.clone(), size: st.len, mtime: st.modified.ns, ctime: st.changed.ns, hash: "", facts }, true)
 }
 
 priv fn inspect(ix: Index, s: State, v: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Process } fails { Fault } {
@@ -234,10 +236,36 @@ priv fn inspect(ix: Index, s: State, v: std.json.Value) -> std.json.Value needs 
     base
 }
 
-/// Copies a picture where the user wants it, but never into an indexed folder.
+/// Every folder and file that holds sources: the roots, and what followed links lead to.
+priv fn guarded(ix: Index) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for r in ix.roots { out.push(r.clone()); out.push(std.sys.Fs.resolve(r) catch { std.sys.IoError { .. } => continue }) }
+    let seen: Set<str> = Set.new()
+    for i in 0..ix.n {
+        if ix.flags(i) & LINKED == 0 { continue }
+        // Any part of the path can be the link, also one inside a followed folder.
+        let path = ix.path(i)
+        for k in ix.roots[ix.root(i)].len() + 1..=path.len() {
+            if (k < path.len() && path.byte(k) != '/') || !seen.insert(path[..k].clone()) { continue }
+            let real = std.sys.Fs.resolve(path[..k].clone()) catch { std.sys.IoError { .. } => continue }
+            if !(for d in out { if inside(real, d) { break true } } else { false }) { out.push(real) }
+        }
+    }
+    out
+}
+
+/// Copies a picture where the user wants it, but never over a source or into a folder that holds them.
 priv fn hand_out(ix: Index, out: str, bytes: [u8]) -> str needs { std.sys.Fs } fails { Fault } {
     let full = std.sys.Fs.resolve(out) catch { std.sys.IoError { .. } => fail Fault { code: "no_write", says: "the folder of $out does not exist" } }
-    for r in ix.roots { if inside(full, r) { fail Fault { code: "read_only", says: "$full lies in the indexed folder $r, which is never written to", hint: "Choose a place outside, or leave out away." } } }
+    for r in guarded(ix) { if inside(full, r) { fail Fault { code: "read_only", says: "$full lies in the indexed folder $r, which is never written to", hint: "Choose a place outside, or leave out away." } } }
+    // The same file can also have a name elsewhere, through a hard link or a mount.
+    if (try std.sys.Fs.stat(full)).ok() is .Some(st) {
+        for i in 0..ix.n {
+            if ix.n64(i, INO) != st.inode || ix.n64(i, DEV) != st.dev { continue }
+            let now = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(ix.path(i))) catch { std.sys.IoError { .. } => continue }
+            if now.inode == st.inode && now.dev == st.dev { fail Fault { code: "read_only", says: "$full is the indexed file ${ix.path(i)}", hint: "Choose another name, or leave out away." } }
+        }
+    }
     if !full.ends_with(".png") { fail Fault { code: "bad_argument", says: "out must end in .png" } }
     std.sys.Fs.write_atomic(full, bytes) catch { std.sys.IoError { .. } => fail Fault { code: "no_write", says: "cannot write $full" } }
     full
@@ -257,10 +285,12 @@ priv fn preview(p: Place, ix: Index, v: std.json.Value) -> Reply needs { std.sys
     Reply { data: o.finish(), picture: .Some(path) }
 }
 
-priv fn sheet(p: Place, ix: Index, s: State, v: std.json.Value) -> Reply needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Fault } {
+priv fn sheet(p: Place, ix: Index, s: State, v: std.json.Value) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { Fault } {
     let hits = limits(v)?.run(ix, s.tags)
     if hits.ids.len() == 0 { fail Fault { code: "no_match", says: "nothing matches, so there is no sheet", hint: "Try fewer words or filters with search." } }
-    let assets = [ix.asset(i) for i in slice_of(hits.ids, v, 30, 120)]
+    // As they are on disk now, like preview. One that is gone becomes a card.
+    let assets: Vec<Asset> = []
+    for i in slice_of(hits.ids, v, 30, 120) { if (try current(ix, i)).ok() is .Some(now) { assets.push(now.0.clone()) } else { assets.push(ix.asset(i)) } }
     if assets.len() == 0 { fail Fault { code: "no_match", says: "there are only ${hits.ids.len()} matches", hint: "Use a smaller offset." } }
     let first = std.num.min(number(v, "offset", 0), hits.ids.len())
     let title = word(v, "title")

@@ -110,19 +110,22 @@ pub fn obj_read(b: [u8]) -> Obj fails { Broken } {
 }
 
 /// A file named by a model, if it lies in the indexed root.
-priv fn beside(path: str, name: str, root: str, most: u64) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+priv fn beside(path: str, name: str, root: str, most: u64, mut l: Load) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
     let to = std.path.join(std.path.parent(path) ?? "/", name.replace("\\", "/"))
+    l.name(to)
     let real = std.sys.Fs.resolve(to) catch { std.sys.IoError { .. } => return .None }
     if !inside(real, root) { return .None }
-    (try std.sys.Fs.read_regular_bounded(real, most)).ok()
+    let bytes = std.sys.Fs.read_regular_bounded(real, std.num.min(most, l.left)) catch { _ => return .None }
+    l.left -= std.num.min(bytes.len(), l.left)
+    .Some(move bytes)
 }
 
 /// How many textures the MTL files name. With `art` it also loads colours and pictures.
-pub fn Obj.dress(mut o: Obj, path: str, root: str, art: bool) -> u64 needs { std.sys.Fs } {
+pub fn Obj.dress(mut o: Obj, path: str, root: str, art: bool, mut l: Load) -> u64 needs { std.sys.Fs } {
     let textures: Set<str> = Set.new()
     o.mesh.materials = [Material {} for _ in 0..o.materials.len() + 1]
     for name in o.libraries {
-        let .Some(bytes) = beside(path, name, root, 16777216) else { continue }
+        let .Some(bytes) = beside(path, name, root, 16777216, mut l) else { continue }
         let b = bytes.view_of()
         let (next, now) = (0u64, 0u64)
         while next < b.len() {
@@ -143,10 +146,12 @@ pub fn Obj.dress(mut o: Obj, path: str, root: str, art: bool) -> u64 needs { std
                 let file = if line.starts_with("-") { line[(line.rfind(" ") ?? 0) + 1..].clone() } else { line }
                 textures.insert(file.clone())
                 if !art || now == 0 { continue }
-                if beside(path, file, root, 268435456) is .Some(raw) {
-                    let img = try { shrink(decode_picture(raw.view_of(), 1024)?, 1024)? }
-                    if img is .Ok(p) { o.mesh.materials[now].art = .Some(p.clone()); o.mesh.materials[now].color = [1.0, 1.0, 1.0, 1.0] }
-                }
+                let place = l.arts.lookup(file)
+                if place is .None { if beside(path, file, root, 268435456, mut l) is .Some(raw) {
+                    let got: Option<u64> = try { l.keep(mut o.mesh, file, shrink(decode_picture(raw.view_of(), 1024)?, 1024)?)? }
+                    place = got
+                } }
+                if place is .Some(k) { o.mesh.materials[now].art = .Some(k); o.mesh.materials[now].color = [1.0, 1.0, 1.0, 1.0] }
             }
         }
     }

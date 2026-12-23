@@ -174,7 +174,8 @@ priv fn triangle(m: Mesh, v: [f32], t: u64, mat: Material, light: [f32], w: u64,
             let o = y * w + x
             if z <= depth[o] { continue }
             let base = mat.color
-            if mat.art is .Some(img) {
+            if mat.art is .Some(k) {
+                let img = m.arts[k]
                 let (ua, ub, uc) = (ia * LANES + 6, ib * LANES + 6, ic * LANES + 6)
                 let s = sample(img, m.at[ua] * ka + m.at[ub] * kb + m.at[uc] * kc, m.at[ua + 1] * ka + m.at[ub + 1] * kb + m.at[uc + 1] * kc, light)
                 for k in 0..4 { base[k] *= s[k] }

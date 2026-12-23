@@ -35,7 +35,8 @@ pub fn square(m: [f64; 16]) -> bool {
 pub struct Material {
     /// Linear light.
     pub color: [f32; 4] = [0.8, 0.8, 0.8, 1.0]
-    pub art: Option<image.Image> = .None
+    /// Which of the mesh's pictures covers it.
+    pub art: Option<u64> = .None
     /// Pixels below this alpha are holes.
     pub cutoff: f32 = 0.0
     pub glass: bool = false
@@ -46,10 +47,34 @@ pub struct Material {
 pub struct Part { pub from: u64, pub to: u64, pub material: u64 }
 
 /// Eight numbers for each corner: position, normal, texture position. A zero normal means there is none.
-pub struct Mesh { pub at: Vec<f32>, pub tri: Vec<u32>, pub parts: Vec<Part>, pub materials: Vec<Material> }
+pub struct Mesh { pub at: Vec<f32>, pub tri: Vec<u32>, pub parts: Vec<Part>, pub materials: Vec<Material>, pub arts: Vec<image.Image> }
 pub const LANES: u64 = 8
 
-pub fn Mesh.new() -> Mesh { Mesh { at: [], tri: [], parts: [], materials: [] } }
+pub fn Mesh.new() -> Mesh { Mesh { at: [], tri: [], parts: [], materials: [], arts: [] } }
+
+/// What loading one model may still use, and what it has used. Everything a model names is charged here
+/// before it is kept, so a small file that names a large one many times cannot fill the memory.
+pub struct Load {
+    pub left: u64 = 536_870_912
+    /// Each other file the model names, with its version from before it was read.
+    pub uses: Map<str, str> = Map.new()
+    /// Pictures that are loaded, by what the model calls them.
+    pub arts: Map<str, u64> = Map.new()
+}
+pub fn Load.spend(mut l: Load, n: u64) fails { Broken } {
+    if n > l.left { fail Broken { says: "the model needs too much memory" } }
+    l.left -= n
+}
+pub fn Load.name(mut l: Load, path: str) needs { std.sys.Fs } {
+    if l.uses.lookup(path) is .None { l.uses.insert(path.clone(), version(path)) }
+}
+/// Adds a picture to the mesh under the name that finds it again.
+pub fn Load.keep(mut l: Load, mut m: Mesh, name: str, move img: image.Image) -> u64 fails { Broken } {
+    l.spend(img.pixels.len())?
+    m.arts.push(move img)
+    l.arts.insert(name.clone(), m.arts.len() - 1)
+    m.arts.len() - 1
+}
 pub fn Mesh.push(mut m: Mesh, p: (f64, f64, f64), n: (f64, f64, f64), u: f32, v: f32) {
     for x in [p.0.to_f32(), p.1.to_f32(), p.2.to_f32(), n.0.to_f32(), n.1.to_f32(), n.2.to_f32(), u, v] { m.at.push(x) }
 }

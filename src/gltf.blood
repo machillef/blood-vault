@@ -17,8 +17,10 @@ pub struct Gltf {
     bin: u64, bin_len: u64
     /// The folder of the file, and the indexed root that no reference may leave.
     dir: str, root: str
-    /// Buffers from other files or from data addresses.
+    /// Buffers from other files or from data addresses, each file once.
     loaded: Vec<std.bytes.Bytes>
+    /// For each buffer its place in `loaded`, counted from one. Zero is the binary chunk.
+    buffers: Vec<u64>
 }
 
 /// Exactly `n` bytes at `at`.
@@ -92,48 +94,76 @@ pub fn Gltf.open(c: Chunks, path: str, root: str) -> Gltf from { c } fails { Bro
     let doc = std.json.Doc.parse_bytes(c.words.view_of()) catch { std.json.Bad { .. } => fail Broken { says: "its JSON is damaged" } }
     let has_asset = doc.root().is_object() && doc.root().get("asset") is .Some(_)
     if !has_asset { fail Broken { says: "this is not a glTF file" } }
-    Gltf { doc, bin: c.bin, bin_len: c.bin_len, dir: std.path.parent(path) ?? "/", root: root.clone(), loaded: [] }
+    Gltf { doc, bin: c.bin, bin_len: c.bin_len, dir: std.path.parent(path) ?? "/", root: root.clone(), loaded: [], buffers: [] }
 }
 
 /// The bytes behind a relative address or a data address.
-priv fn fetch(g: Gltf, uri: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { Broken } {
-    let out = std.bytes.Bytes.new()
+priv fn fetch(g: Gltf, uri: str, mut l: Load) -> std.bytes.Bytes needs { std.sys.Fs } fails { Broken } {
     if uri.starts_with("data:") {
+        l.spend(uri.len())?
+        let out = std.bytes.Bytes.new()
         let comma = uri.find(",") catch { NotFound { .. } => fail Broken { says: "a data address is damaged" } }
         let bytes = std.enc.base64_decode_vec(uri[comma + 1..], std.enc.Base64.Standard) catch { _ => fail Broken { says: "a data address is damaged" } }
         out.push_bytes(bytes)
         return out
     }
+    let (path, size) = locate(g, uri, mut l)?
+    l.spend(size)?
+    std.sys.Fs.read_regular_bounded(path, size) catch { _ => fail Broken { says: "\"${leaf(path)}\" cannot be read" } }
+}
+/// The real path and the size of a file that the model names.
+priv fn locate(g: Gltf, uri: str, mut l: Load) -> (str, u64) needs { std.sys.Fs } fails { Broken } {
     let name: str = ""
     std.url.decode_segment(uri, mut name) catch { std.Malformed { .. } => { name = uri.clone() } }
-    let path = std.sys.Fs.resolve(std.path.join(g.dir, name)) catch { std.sys.IoError { .. } => "" }
+    let asked = std.path.join(g.dir, name)
+    // Also when it is missing, so that a picture is drawn again once it is there.
+    l.name(asked)
+    let path = std.sys.Fs.resolve(asked) catch { std.sys.IoError { .. } => "" }
     // A model may not make the vault read files outside the indexed folder.
     if name.contains("://") || !inside(path, g.root) { fail Broken { says: "\"$name\" is outside the indexed folder or missing" } }
     let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => fail Broken { says: "\"$name\" is missing" } }
     if !(st.kind is .File) || st.len > HEAVY { fail Broken { says: "\"$name\" cannot be loaded" } }
-    std.sys.Fs.read_into(path, mut out) catch { std.sys.IoError { .. } => fail Broken { says: "\"$name\" cannot be read" } }
-    out
+    (path, st.len)
 }
-priv fn Gltf.load(mut g: Gltf) needs { std.sys.Fs } fails { Broken } {
-    if g.loaded.len() > 0 { return }
+priv fn Gltf.load(mut g: Gltf, mut l: Load) needs { std.sys.Fs } fails { Broken } {
+    if g.buffers.len() > 0 { return }
+    // The sizes of all files come first, so that a model that is too large is refused before any is read.
+    let places: Vec<str> = []
+    let sizes: Map<str, u64> = Map.new()
     for i in 0..g.items("buffers") {
         let uri = txt(nth(all(g.doc.root(), "buffers")?, i)?, "uri")
-        let bytes = if uri == "" { std.bytes.Bytes.new() } else { fetch(g, uri)? }
-        g.loaded.push(move bytes)
+        if uri == "" || uri.starts_with("data:") { places.push(""); continue }
+        let (path, size) = locate(g, uri, mut l)?
+        sizes.insert(path.clone(), size)
+        places.push(path)
+    }
+    let total: u64 = 0
+    sizes.for_each { _, size => total += size }
+    if total > l.left { fail Broken { says: "the model needs too much memory" } }
+    let known: Map<str, u64> = Map.new()
+    for i in 0..places.len() {
+        let uri = txt(nth(all(g.doc.root(), "buffers")?, i)?, "uri")
+        if uri == "" { g.buffers.push(0); continue }
+        if known.lookup(places[i]) is .Some(k) { g.buffers.push(k); continue }
+        g.loaded.push(fetch(g, uri, mut l)?)
+        g.buffers.push(g.loaded.len())
+        if places[i] != "" { known.insert(places[i].clone(), g.loaded.len()) }
     }
 }
 
 /// `n` bytes of a buffer view from `skip` on.
-priv fn Gltf.view(g: Gltf, fd: std.os.Fd, id: u64, skip: u64, n: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { Broken } {
+priv fn Gltf.view(g: Gltf, fd: std.os.Fd, id: u64, skip: u64, n: u64, mut l: Load) -> std.bytes.Bytes needs { std.sys.Fs } fails { Broken } {
     let v = nth(all(g.doc.root(), "bufferViews")?, id)?
     if v.get("extensions") is .Some(x) { if x.get("EXT_meshopt_compression") is .Some(_) { fail Broken { says: "meshopt compression is not supported" } } }
     if skip + n > need(v, "byteLength")? { fail Broken { says: "bufferViews[$id] is too short" } }
     let at = num(v, "byteOffset", 0)? + skip
     let buffer = num(v, "buffer", 0)?
-    if buffer < g.loaded.len() && g.loaded[buffer].len() > 0 {
-        if at + n > g.loaded[buffer].len() { fail Broken { says: "buffers[$buffer] is too short" } }
+    let place = if buffer < g.buffers.len() { g.buffers[buffer] } else { 0 }
+    l.spend(n)?
+    if place > 0 {
+        if at + n > g.loaded[place - 1].len() { fail Broken { says: "buffers[$buffer] is too short" } }
         let out = std.bytes.Bytes.with_capacity(n)
-        out.push_bytes(g.loaded[buffer].view_of()[at..at + n])
+        out.push_bytes(g.loaded[place - 1].view_of()[at..at + n])
         return out
     }
     if g.bin == 0 || at + n > g.bin_len { fail Broken { says: "buffers[$buffer] is too short" } }
@@ -157,7 +187,7 @@ priv fn read_one(b: [u8], i: u64, component: u64) -> f64 {
 }
 
 /// All numbers of an accessor, `want` for each element.
-priv fn Gltf.numbers(g: Gltf, fd: std.os.Fd, id: u64, want: u64) -> Vec<f32> needs { std.sys.Fs } fails { Broken } {
+priv fn Gltf.numbers(g: Gltf, fd: std.os.Fd, id: u64, want: u64, mut l: Load) -> Vec<f32> needs { std.sys.Fs } fails { Broken } {
     let a = nth(all(g.doc.root(), "accessors")?, id)?
     let n = need(a, "count")?
     let component = need(a, "componentType")?
@@ -166,12 +196,13 @@ priv fn Gltf.numbers(g: Gltf, fd: std.os.Fd, id: u64, want: u64) -> Vec<f32> nee
     if have < want || wide == 0 || n * have * wide > HEAVY { fail Broken { says: "accessors[$id] has an unexpected shape" } }
     if a.get("sparse") is .Some(_) { fail Broken { says: "sparse accessors are not supported" } }
     if n == 0 { return [] }
+    l.spend(n * want * 4)?
     let .Some(_) = a.get("bufferView") else { return Vec.filled(n * want, 0.0f32) }
     let view = need(a, "bufferView")?
     let given = num(nth(all(g.doc.root(), "bufferViews")?, view)?, "byteStride", 0)?
     let step = if given == 0 { have * wide } else { given }
     if step < have * wide || step > 4096 { fail Broken { says: "bufferViews[$view] has a wrong stride" } }
-    let bytes = g.view(fd, view, num(a, "byteOffset", 0)?, step * (n - 1) + have * wide)?
+    let bytes = g.view(fd, view, num(a, "byteOffset", 0)?, step * (n - 1) + have * wide, mut l)?
     let b = bytes.view_of()
     let normal = if a.get("normalized") is .Some(x) { x.as_bool() ?? false } else { false }
     let by = if normal { 1.0 / scale_of(component) } else { 1.0 }
@@ -179,14 +210,14 @@ priv fn Gltf.numbers(g: Gltf, fd: std.os.Fd, id: u64, want: u64) -> Vec<f32> nee
     for i in 0..n { for k in 0..want { out.push((read_one(b, i * step + k * wide, component) * by).to_f32()) } }
     out
 }
-priv fn Gltf.indices(g: Gltf, fd: std.os.Fd, id: u64) -> Vec<u32> needs { std.sys.Fs } fails { Broken } {
+priv fn Gltf.indices(g: Gltf, fd: std.os.Fd, id: u64, mut l: Load) -> Vec<u32> needs { std.sys.Fs } fails { Broken } {
     let a = nth(all(g.doc.root(), "accessors")?, id)?
     let n = need(a, "count")?
     let component = need(a, "componentType")?
     let wide = width_of(component)
     if wide == 0 || n * wide > HEAVY { fail Broken { says: "accessors[$id] has an unexpected shape" } }
     if n == 0 { return [] }
-    let bytes = g.view(fd, need(a, "bufferView")?, num(a, "byteOffset", 0)?, n * wide)?
+    let bytes = g.view(fd, need(a, "bufferView")?, num(a, "byteOffset", 0)?, n * wide, mut l)?
     let b = bytes.view_of()
     [read_one(b, i * wide, component).to_u32() for i in 0..n]
 }
@@ -283,28 +314,32 @@ pub fn Gltf.facts(mut g: Gltf, fd: std.os.Fd, mut x: Facts) needs { std.sys.Fs }
     for d in 0..3 { if boxed { x.low[d] = low[d].to_f32(); x.high[d] = high[d].to_f32() } }
     if !exact && x.triangles > 0 {
         // The corners of a turned box reach too far, and a skin moves its mesh: measure the vertices.
-        let real = (try g.mesh(fd, false)).ok()
+        // A scan does this for many models at once, so each gets less.
+        let l = Load { left: HEAVY / 4 }
+        let real = (try g.mesh(fd, false, mut l)).ok()
         if real is .Some(m) { if m.bounds() is .Some(b) { x.low = b.0; x.high = b.1; boxed = true } }
         else if boxed { x.note = "bounds are rough" }
     }
     if boxed { x.flags |= BOXED }
 }
 
-priv fn Gltf.picture(g: Gltf, fd: std.os.Fd, texture: u64) -> image.Image needs { std.sys.Fs } fails { Broken } {
+/// The place of a texture among the mesh's pictures. Materials that share an image share its picture.
+priv fn Gltf.picture(g: Gltf, fd: std.os.Fd, texture: u64, mut l: Load, mut out: Mesh) -> u64 needs { std.sys.Fs } fails { Broken } {
     let t = nth(all(g.doc.root(), "textures")?, texture)?
     let source = num(t, "source", HUGE - 1)?
     if t.get("extensions") is .Some(x) { if x.get("EXT_texture_webp") is .Some(w) { source = need(w, "source")? } }
+    if l.arts.lookup("$source") is .Some(k) { return k }
     let i = nth(all(g.doc.root(), "images")?, source)?
     let bytes = std.bytes.Bytes.new()
     if i.get("bufferView") is .Some(_) {
         let v = need(i, "bufferView")?
-        bytes = g.view(fd, v, 0, need(nth(all(g.doc.root(), "bufferViews")?, v)?, "byteLength")?)?
-    } else { bytes = fetch(g, txt(i, "uri"))? }
+        bytes = g.view(fd, v, 0, need(nth(all(g.doc.root(), "bufferViews")?, v)?, "byteLength")?, mut l)?
+    } else { bytes = fetch(g, txt(i, "uri"), mut l)? }
     // A texture has more detail than a small picture shows. Averaging it first avoids noise.
-    shrink(decode_picture(bytes.view_of(), 1024)?, 1024)?
+    l.keep(mut out, "$source", shrink(decode_picture(bytes.view_of(), 1024)?, 1024)?)?
 }
 
-priv fn Gltf.material(g: Gltf, fd: std.os.Fd, id: u64) -> Material needs { std.sys.Fs } fails { Broken } {
+priv fn Gltf.material(g: Gltf, fd: std.os.Fd, id: u64, mut l: Load, mut mesh: Mesh) -> Material needs { std.sys.Fs } fails { Broken } {
     let m = nth(all(g.doc.root(), "materials")?, id)?
     let out = Material { color: [1.0, 1.0, 1.0, 1.0] }
     let mode = txt(m, "alphaMode")
@@ -317,17 +352,17 @@ priv fn Gltf.material(g: Gltf, fd: std.os.Fd, id: u64) -> Material needs { std.s
     if pbr is .Some(p) {
         let c = reals(p, factor, [1.0, 1.0, 1.0, 1.0])
         for k in 0..4 { out.color[k] = c[k].clamp(0.0, 1.0).to_f32() }
-        if p.get(slot) is .Some(t) { out.art = (try g.picture(fd, need(t, "index")?)).ok() }
+        if p.get(slot) is .Some(t) { out.art = (try g.picture(fd, need(t, "index")?, mut l, mut mesh)).ok() }
     }
     out
 }
 
 /// The whole scene in its rest pose. `art` also loads materials and textures.
-pub fn Gltf.mesh(mut g: Gltf, fd: std.os.Fd, art: bool) -> Mesh needs { std.sys.Fs } fails { Broken } {
-    g.load()?
+pub fn Gltf.mesh(mut g: Gltf, fd: std.os.Fd, art: bool, mut l: Load) -> Mesh needs { std.sys.Fs } fails { Broken } {
+    g.load(mut l)?
     let out = Mesh.new()
     let materials = g.items("materials")
-    if art { for i in 0..materials { out.materials.push(g.material(fd, i)?) } }
+    if art { for i in 0..materials { let m = g.material(fd, i, mut l, mut out)?; out.materials.push(m) } }
     // The last one is for parts without a material.
     out.materials.push(Material {})
     let (seen, world) = g.world()?
@@ -340,7 +375,7 @@ pub fn Gltf.mesh(mut g: Gltf, fd: std.os.Fd, art: bool) -> Mesh needs { std.sys.
         if node.get("skin") is .Some(_) {
             let skin = nth(all(g.doc.root(), "skins")?, need(node, "skin")?)?
             let .Some(joints) = skin.get("joints") else { fail Broken { says: "a skin has no joints" } }
-            let inverse: Vec<f32> = if skin.get("inverseBindMatrices") is .Some(_) { g.numbers(fd, need(skin, "inverseBindMatrices")?, 16)? } else { [] }
+            let inverse: Vec<f32> = if skin.get("inverseBindMatrices") is .Some(_) { g.numbers(fd, need(skin, "inverseBindMatrices")?, 16, mut l)? } else { [] }
             for j in 0..joints.len() {
                 let id = if joints.at(j) is .Some(x) { x.as_u64() ?? HUGE } else { HUGE }
                 if id >= world.len() { fail Broken { says: "a skin names a missing joint" } }
@@ -356,17 +391,18 @@ pub fn Gltf.mesh(mut g: Gltf, fd: std.os.Fd, art: bool) -> Mesh needs { std.sys.
             if p.get("extensions") is .Some(x) { if x.get("KHR_draco_mesh_compression") is .Some(_) { fail Broken { says: "Draco compression is not supported" } } }
             let .Some(attributes) = p.get("attributes") else { continue }
             let .Some(_) = attributes.get("POSITION") else { continue }
-            let pos = g.numbers(fd, need(attributes, "POSITION")?, 3)?
+            let pos = g.numbers(fd, need(attributes, "POSITION")?, 3, mut l)?
             let n = pos.len() / 3
             let extra: Vec<Vec<f32>> = []
             let names: [str; 4] = ["NORMAL", "TEXCOORD_0", "JOINTS_0", "WEIGHTS_0"]
             let want: [u64; 4] = [3, 2, 4, 4]
             for e in 0..4 {
                 let used = if e < 2 { art } else { bones.len() > 0 }
-                let xs: Vec<f32> = if used && attributes.get(names[e]) is .Some(_) { g.numbers(fd, need(attributes, names[e])?, want[e])? } else { [] }
+                let xs: Vec<f32> = if used && attributes.get(names[e]) is .Some(_) { g.numbers(fd, need(attributes, names[e])?, want[e], mut l)? } else { [] }
                 if xs.len() != n * want[e] { xs = [] }
                 extra.push(move xs)
             }
+            l.spend(n * LANES * 4)?
             let first = out.at.len() / LANES
             if (first + n) >> 32 != 0 { fail Broken { says: "the model is too large to draw" } }
             for v in 0..n {
@@ -393,10 +429,11 @@ pub fn Gltf.mesh(mut g: Gltf, fd: std.os.Fd, art: bool) -> Mesh needs { std.sys.
                 let (a, b) = if extra[1].len() > 0 { (extra[1][v * 2], extra[1][v * 2 + 1]) } else { (0.0f32, 0.0f32) }
                 out.push(at, normal, a, b)
             }
-            let ids: Vec<u32> = if p.get("indices") is .Some(_) { g.indices(fd, need(p, "indices")?)? } else { [q.to_u32() for q in 0..n] }
+            let ids: Vec<u32> = if p.get("indices") is .Some(_) { g.indices(fd, need(p, "indices")?, mut l)? } else { [q.to_u32() for q in 0..n] }
             let from = out.tri.len() / 3
             let corners = ids.len()
             let count = if mode == 4 { corners / 3 } else if corners > 2 { corners - 2 } else { 0 }
+            l.spend(count * 12)?
             for t in 0..count {
                 let (a, b, c) = if mode == 4 { (t * 3, t * 3 + 1, t * 3 + 2) } else if mode == 6 { (0u64, t + 1, t + 2) } else if t % 2 == 0 { (t, t + 1, t + 2) } else { (t + 1, t, t + 2) }
                 if ids[a].to_u64() >= n || ids[b].to_u64() >= n || ids[c].to_u64() >= n { fail Broken { says: "an index points past the vertices" } }

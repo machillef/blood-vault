@@ -63,6 +63,12 @@ pub fn write_private(path: str, bytes: [u8]) needs { std.sys.Fs } fails { Fault 
     }
 }
 
+/// What tells one content of a file from the next without reading it: size, both times and identity.
+pub fn version(path: str) -> str needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { std.sys.IoError { .. } => return "missing" }
+    "${st.len} ${st.modified.ns} ${st.changed.ns} ${st.inode} ${st.dev}"
+}
+
 /// Holds the vault for one writer. `wait` waits for the other one, otherwise a busy vault is a fault.
 pub fn hold(p: Place, wait: bool) -> std.os.Fd needs { std.sys.Fs } fails { Fault } {
     private_dir(p.data)?
@@ -88,10 +94,7 @@ pub fn State.load(p: Place) -> State needs { std.sys.Fs } fails { Fault } {
         let r = roots.at(i) ?? .Null
         out.roots.push(Root { path: word(r, "path"), ignore: strings(r, "ignore"), hidden: yes(r, "hidden"), gitignore: at(r, "gitignore").as_bool() ?? true, follow: yes(r, "follow"), noise: yes(r, "noise") })
     }
-    if at(v, "tags") is .Object { keys, .. } {
-        let tags = at(v, "tags")
-        for i in 0..keys.len() { out.tags.insert(keys.get(i).clone(), strings(tags, keys.get(i))) }
-    }
+    if at(v, "tags") is .Object { keys, values } { for i in 0..keys.len() { out.tags.insert(keys.get(i).clone(), texts(values.get(i))) } }
     out
 }
 

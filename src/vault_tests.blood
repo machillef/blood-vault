@@ -94,6 +94,51 @@ test "a TGA survives both codings" {
     assert short is .None
 }
 
+test "a TGA palette can start above zero" {
+    // 2 x 1, one byte for each pixel, two colours that pixels call 5 and 6.
+    let file: Vec<u8> = [0, 1, 1, 5, 0, 2, 0, 24, 0, 0, 0, 0, 2, 0, 1, 0, 8, 32, 10, 20, 30, 40, 50, 60, 6, 5]
+    let a = tga_decode(file) catch { _ => { assert false; return } }
+    let want: [u8; 8] = [60, 50, 40, 255, 30, 20, 10, 255]
+    assert a.pixels.view_of().eq(want)
+    // One below the start and one past the end.
+    for wrong in [4u8, 7] {
+        file[24] = wrong
+        let bad = (try tga_decode(file)).ok()
+        assert bad is .None
+    }
+}
+
+test "TGA rows can start at any corner" {
+    // 2 x 2 grey: the pixels 1, 2, 3, 4 as stored, and where each corner puts them.
+    let cases: [(u8, [u8; 4]); 4] = [(0, [3, 4, 1, 2]), (16, [4, 3, 2, 1]), (32, [1, 2, 3, 4]), (48, [2, 1, 4, 3])]
+    for one in cases {
+        let file: Vec<u8> = [0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 2, 0, 8, one.0, 1, 2, 3, 4]
+        let a = tga_decode(file) catch { _ => { assert false; return } }
+        for k in 0..4 { assert a.pixels[k * 4] == one.1[k] }
+    }
+}
+
+test "A-law and mu-law bytes" {
+    // From the tables of ITU-T G.711, scaled to 16 bits.
+    assert law(0xd5, true) == 8.0 / 32768.0
+    assert law(0x55, true) == -8.0 / 32768.0
+    assert law(0xaa, true) == 32256.0 / 32768.0
+    assert law(0x2a, true) == -32256.0 / 32768.0
+    assert law(0xff, false) == 0.0
+    assert law(0x80, false) == 32124.0 / 32768.0
+    assert law(0x00, false) == -32124.0 / 32768.0
+}
+
+test "a model may use only so much" {
+    let l = Load { left: 100 }
+    let first = (try l.spend(60)).ok()
+    let second = (try l.spend(60)).ok()
+    let third = (try l.spend(40)).ok()
+    assert first is .Some(_)
+    assert second is .None
+    assert third is .Some(_)
+}
+
 test "text fits its room" {
     let s = fitted("a_very_long_file_name_for_a_small_cell.png", 10.0, 90.0)
     assert text_width(s, 10.0) <= 90.0

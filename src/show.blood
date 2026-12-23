@@ -8,7 +8,7 @@ const DIM: u32 = 0x98a1ad
 /// One colour for each kind, in the order of KINDS.
 const TINTS: [u32; 11] = [0x62b6cb, 0xf2a65a, 0x8ac926, 0xe56b6f, 0xb79ced, 0x7aa2f7, 0xd9c5a0, 0x9fb3c8, 0xe0aaff, 0xc08552, 0x8a8f98]
 /// Raise this when pictures change, so that old ones are not shown.
-const EDITION: str = "1"
+const EDITION: str = "2"
 
 /// "12,044 tris · 3 clips": what tells an asset from its neighbours.
 pub fn gist(a: Asset) -> str {
@@ -29,7 +29,7 @@ pub fn clock(ms: u32) -> str {
 }
 
 /// A picture of one asset, `side` pixels on its longer side.
-priv fn draw(a: Asset, root: str, side: u32, turn: f64) -> image.Image needs { std.sys.Fs } fails { Broken } {
+priv fn draw(a: Asset, root: str, side: u32, turn: f64, mut l: Load) -> image.Image needs { std.sys.Fs } fails { Broken } {
     let ext = extension(a.path)
     let kind = a.facts.kind
     if kind is .Image && ext != "svg" {
@@ -39,7 +39,7 @@ priv fn draw(a: Asset, root: str, side: u32, turn: f64) -> image.Image needs { s
     }
     if kind is .Model && (ext == "glb" || ext == "gltf" || ext == "obj") {
         let fd = std.sys.Fs.open(a.path, .ReadNonBlock) catch { std.sys.IoError { .. } => fail Broken { says: "the file cannot be read" } }
-        let m = try load_mesh(fd, a, root, ext == "obj")
+        let m = try load_mesh(fd, a, root, ext == "obj", mut l)
         std.sys.Fs.close_quiet(move fd)
         return draw_mesh(m?, side, turn)?
     }
@@ -47,16 +47,17 @@ priv fn draw(a: Asset, root: str, side: u32, turn: f64) -> image.Image needs { s
     if a.facts.lines > 0 { return page(a, side)? }
     card(a, side, "")
 }
-priv fn load_mesh(fd: std.os.Fd, a: Asset, root: str, obj: bool) -> Mesh needs { std.sys.Fs } fails { Broken } {
+priv fn load_mesh(fd: std.os.Fd, a: Asset, root: str, obj: bool, mut l: Load) -> Mesh needs { std.sys.Fs } fails { Broken } {
     if obj {
         let bytes = cut(fd, 0, std.sys.Fs.size(fd) ?? 0)?
         let o = obj_read(bytes.view_of())?
-        o.dress(a.path, root, true)
-        return o.mesh.clone()
+        o.dress(a.path, root, true, mut l)
+        let Obj { mesh, .. } = move o
+        return mesh
     }
     let c = Chunks.read(fd, std.sys.Fs.size(fd) ?? 0)?
     let g = Gltf.open(c, a.path, root)?
-    g.mesh(fd, true)?
+    g.mesh(fd, true, mut l)?
 }
 
 /// Scales a picture to fit. Clear parts get a checkerboard, and tiny pictures keep hard pixels.
@@ -130,14 +131,15 @@ priv fn page(a: Asset, side: u32) -> image.Image needs { std.sys.Fs } fails { Br
 priv fn wave(a: Asset, side: u32) -> image.Image needs { std.sys.Fs } fails { Broken } {
     let most: u64 = 134217728
     let pcm: Vec<u8> = []
-    let (frame, bits, channels, float) = (0u64, 0u64, 0u64, false)
+    let (frame, bits, channels, coding) = (0u64, 0u64, 0u64, 1u64)
     if a.facts.format == "WAV" {
         let fd = std.sys.Fs.open(a.path, .ReadNonBlock) catch { std.sys.IoError { .. } => fail Broken { says: "the file cannot be read" } }
         let part = try { let w = wav_parts(fd, a.size)?; let bytes = cut(fd, w.at, std.num.min(w.len, most))?.into_vec(); (w, bytes) }
         std.sys.Fs.close_quiet(move fd)
         let (w, bytes) = part?
         pcm = bytes
-        frame = w.frame; bits = w.bits; channels = w.channels; float = w.float
+        frame = w.frame; bits = w.bits; channels = w.channels; coding = w.coding
+        if w.trouble() != "" { fail Broken { says: w.trouble() } }
     } else {
         let raw = std.sys.Fs.read_regular_bounded(a.path, most) catch { _ => fail Broken { says: "the file cannot be read" } }
         let sound = flac.decode(raw.view_of(), most * 2) catch { _ => fail Broken { says: "the sound is damaged" } }
@@ -162,11 +164,11 @@ priv fn wave(a: Asset, side: u32) -> image.Image needs { std.sys.Fs } fails { Br
         while i < std.num.min(to, frames) {
             let o = i * frame
             let v = match bytes {
-                1 => (pcm[o].to_f64() - 128.0) / 128.0
+                1 => if coding == 1 { (pcm[o].to_f64() - 128.0) / 128.0 } else { law(pcm[o], coding == 6) }
                 2 => (pcm[o].to_u16() | (pcm[o + 1].to_u16() << 8)).to_i16().to_f64() / 32768.0
                 3 => ((pcm[o].to_u32() << 8) | (pcm[o + 1].to_u32() << 16) | (pcm[o + 2].to_u32() << 24)).to_i32().to_f64() / 2147483648.0
-                4 => { let u = std.bytes.load_u32_le(pcm, o); if float { std.f32.from_bits(u).to_f64() } else { u.to_i32().to_f64() / 2147483648.0 } }
-                _ => 0.0
+                4 => { let u = std.bytes.load_u32_le(pcm, o); if coding == 3 { std.f32.from_bits(u).to_f64() } else { u.to_i32().to_f64() / 2147483648.0 } }
+                _ => std.f64.from_bits(std.bytes.load_u32_le(pcm, o).to_u64() | (std.bytes.load_u32_le(pcm, o + 4).to_u64() << 32))
             }
             low = low.min(v); high = high.max(v); sum += v * v; seen += 1.0
             i += step
@@ -184,9 +186,13 @@ priv fn wave(a: Asset, side: u32) -> image.Image needs { std.sys.Fs } fails { Br
 pub struct Shown { pub path: str, pub bytes: Vec<u8>, pub trouble: str }
 
 pub fn picture(p: Place, a: Asset, root: str, side: u32, turn: f64) -> Shown needs { std.sys.Fs } fails { Fault } {
-    let key = std.hash.blake3("$EDITION|${a.path}|${a.size}|${a.mtime}|$side|$turn")
-    let name: str = ""
-    for k in 0..12 { name.push(hex(key[k])) }
+    // The name stands for the content: of the asset, and for a model also of the files it names. Which files
+    // those are is known after drawing, so a list beside the pictures keeps them for the next time.
+    let own = "$EDITION|$root|${a.path}|${a.size}|${a.mtime}|${a.ctime}|$side|$turn"
+    let list = "${p.pictures()}/${short(own)}.uses"
+    let used: Map<str, str> = Map.new()
+    if a.facts.kind is .Model { for f in (std.sys.Fs.read_text(list) ?? "").split("\0") { if f != "" { used.insert(f.clone(), version(f)) } } }
+    let name = short("$own${versions(used)}")
     // A note beside a card keeps the reason for it, so that a cached card still tells it.
     let path = "${p.pictures()}/$name.png"
     let sorry = "${p.pictures()}/$name.txt"
@@ -195,11 +201,34 @@ pub fn picture(p: Place, a: Asset, root: str, side: u32, turn: f64) -> Shown nee
     private_dir(p.cache)?
     private_dir(p.pictures())?
     let trouble: str = ""
-    let img = draw(a, root, side, turn) catch { Broken { says } => { trouble = says.clone(); card(a, side, says) } }
+    let l = Load {}
+    let img = draw(a, root, side, turn, mut l) catch { Broken { says } => { trouble = says.clone(); card(a, side, says) } }
     let bytes = png(img)?
+    if l.uses.len() + used.len() > 0 {
+        let files = l.uses.keys()
+        files.sort()
+        write_private(list, std.text.join(files, "\0"))?
+        name = short("$own${versions(l.uses)}")
+        path = "${p.pictures()}/$name.png"
+        sorry = "${p.pictures()}/$name.txt"
+    }
     if trouble != "" { write_private(sorry, trouble)? }
     write_private(path, bytes)?
     Shown { path, bytes, trouble }
+}
+
+priv fn short(s: str) -> str {
+    let key = std.hash.blake3(s)
+    let out = ""
+    for k in 0..12 { out.push(hex(key[k])) }
+    out
+}
+priv fn versions(used: Map<str, str>) -> str {
+    let files = used.keys()
+    files.sort()
+    let out = ""
+    for f in files { out.push("\0$f\0${used.get(f) ?? ""}") }
+    out
 }
 
 pub struct Sheet { pub title: str, pub note: str, pub columns: u64, pub cell: u32, pub first: u64 }

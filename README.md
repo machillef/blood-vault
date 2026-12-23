@@ -103,16 +103,19 @@ BLOOD_PKG=fixtures ./blood.sh build fixtures.main -o ../build/fixtures
 python3 tests/run.py                              # the program against computed files
 ```
 
-`tests/run.py` covers damaged files (960 with random damage), link loops, copies, filters, private modes, a damaged index, commands at the same time, equal answers from the command line and MCP, and that no source file changes in content, mode, owner or times other than the time of last access.
+`tests/run.py` covers damaged files (960 with random damage), link loops, copies, filters, private modes, a damaged index, small models that name large files, edits that keep size and time, pictures aimed at sources through links, commands at the same time, equal answers from the command line and MCP, and that no source file changes in content, mode, owner or times other than the time of last access.
 
 ## Limits
 
 - glTF files with Draco or meshopt compression or sparse accessors are not drawn; the answer says why. Models show their rest pose.
-- OGG and MP3 get a card instead of a wave. SVG, video and fonts get no picture of their own.
+- WAV works with whole numbers, floats, A-law and mu-law. Other codings such as ADPCM are named, and get a card. So do OGG and MP3.
+- A model may use 512 MB for its files, geometry and textures. A larger one gets a card that says so.
+- SVG, video and fonts get no picture of their own.
 - Video sizes and lengths need `ffprobe` on the `PATH`. Everything else works without it.
 - Tags belong to a path, so a moved or renamed file loses them.
 - Names that are not UTF-8 are left out. Letters outside ASCII are drawn as a box on sheets, but searched and reported in full.
-- There is no file watcher; the timer or `refresh` picks up changes. `inspect` and `preview` always read the file as it is now.
+- There is no file watcher; the timer or `refresh` picks up changes. `inspect`, `preview` and `contact-sheet` always read the file as it is now, and for a picture of a model also the files that it names.
+- Facts of a model come from its own file at the last refresh. An edit to a buffer or material file that it names redraws the picture but does not update its bounds or counts.
 - Reading files can change their time of last access, as with any program, depending on how the disk is mounted.
 
 ## Licence

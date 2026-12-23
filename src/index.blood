@@ -76,7 +76,7 @@ pub struct Facts {
 /// A file as the walk found it.
 pub struct Found { pub root: u32, pub rel: str, pub path: str, pub size: u64, pub mtime: i64, pub ctime: i64, pub ino: u64, pub dev: u64, pub linked: bool }
 
-pub struct Asset { pub root: u32, pub path: str, pub rel: str, pub size: u64, pub mtime: i64, pub hash: str, pub facts: Facts }
+pub struct Asset { pub root: u32, pub path: str, pub rel: str, pub size: u64, pub mtime: i64, pub ctime: i64, pub hash: str, pub facts: Facts }
 
 pub linear struct Index { priv map: std.ReadMap, pub n: u64, pub roots: Vec<str>, pub stamp: i64 }
 
@@ -207,7 +207,7 @@ pub fn Index.asset(ix: Index, i: u64) -> Asset {
     let hash: str = ""
     if f.flags & HASHED != 0 { for k in 0..16 { hash.push(hex(b[o + HASH + k])) } }
     let rel = std.text.from_utf8_lossy(ix.rel(i))
-    Asset { root: ix.n32(i, ROOT), path: ix.path(i), rel, size: ix.n64(i, SIZE), mtime: ix.n64(i, MTIME).to_i64(), hash, facts: f }
+    Asset { root: ix.n32(i, ROOT), path: ix.path(i), rel, size: ix.n64(i, SIZE), mtime: ix.n64(i, MTIME).to_i64(), ctime: ix.n64(i, CTIME).to_i64(), hash, facts: f }
 }
 pub fn hex(b: u8) -> str {
     let digits = "0123456789abcdef"

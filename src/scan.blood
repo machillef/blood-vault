@@ -116,13 +116,14 @@ priv fn find_twins(mut w: Builder, roots: [str], mut rep: Report) needs { std.sy
     for i in 0..w.n { w.set_flags(i, w.flags(i) & (255 - TWIN)) }
     for run in runs {
         let first: Map<(u64, u64), u64> = Map.new()
+        let files: Set<(u64, u64)> = Set.new()
         for q in run.0..run.1 {
             let i = sizes[q].1
             if w.flags(i) & HASHED == 0 { continue }
+            // More names of one file are no copies. The first name stands for all of them.
+            if !files.insert((w.n64(i, INO), w.n64(i, DEV))) { continue }
             let h = (w.n64(i, HASH), w.n64(i, HASH + 8))
             if first.lookup(h) is .Some(other) {
-                // Two names of one file are no copies.
-                if w.n64(i, INO) == w.n64(other, INO) && w.n64(i, DEV) == w.n64(other, DEV) { continue }
                 w.set_flags(i, w.flags(i) | TWIN)
                 w.set_flags(other, w.flags(other) | TWIN)
             } else { first.insert(h, i) }

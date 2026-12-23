@@ -22,11 +22,10 @@ pub fn at(v: std.json.Value, key: str) -> std.json.Value { v.get(key) ?? .Null }
 pub fn word(v: std.json.Value, key: str) -> str { at(v, key).as_str() ?? "" }
 pub fn yes(v: std.json.Value, key: str) -> bool { at(v, key).as_bool() ?? false }
 pub fn number(v: std.json.Value, key: str, other: u64) -> u64 { at(v, key).as_u64() ?? other }
-pub fn strings(v: std.json.Value, key: str) -> Vec<str> {
-    let xs = at(v, key)
+pub fn strings(v: std.json.Value, key: str) -> Vec<str> { texts(at(v, key)) }
+pub fn texts(xs: std.json.Value) -> Vec<str> {
     [(xs.at(i) ?? .Null).as_str() ?? "" for i in 0..xs.len()]
 }
-
 pub fn has(xs: [str], x: str) -> bool { for y in xs { if y == x { return true } }; false }
 
 @derive(Copy, Eq)

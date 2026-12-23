@@ -70,6 +70,8 @@ pub fn tga_decode(b: [u8]) -> image.Image fails { image.Error } {
     if w * h > image.MAX_RASTER_PIXELS { fail .PixelLimit { w: size.0, h: size.1 } }
     let kind = b[2]
     let colors = if b[1] == 1 { b[5].to_u64() | (b[6].to_u64() << 8) } else { 0 }
+    // The number that pixels use for the first colour of the palette.
+    let start = b[3].to_u64() | (b[4].to_u64() << 8)
     let entry = (b[7].to_u64() + 7) / 8
     let map = 18 + b[0].to_u64()
     let i = map + colors * entry
@@ -88,27 +90,30 @@ pub fn tga_decode(b: [u8]) -> image.Image fails { image.Error } {
             i += 1
             if repeat {
                 if i + wide > b.len() { fail .Malformed }
-                color = tga_color(b, i, wide, indexed, map, entry, colors)?
+                color = tga_color(b, i, wide, indexed, map, entry, colors, start)?
                 i += wide
             }
         }
         if !repeat {
             if i + wide > b.len() { fail .Malformed }
-            color = tga_color(b, i, wide, indexed, map, entry, colors)?
+            color = tga_color(b, i, wide, indexed, map, entry, colors, start)?
             i += wide
         }
         if kind > 8 { run -= 1 }
         // Rows start at the bottom unless bit 5 says otherwise.
         let y = if b[17] & 32 != 0 { n / w } else { h - 1 - n / w }
-        let to = (y * w + n % w) * 4
+        // And at the left unless bit 4 does.
+        let x = if b[17] & 16 != 0 { w - 1 - n % w } else { n % w }
+        let to = (y * w + x) * 4
         for k in 0..4 { px[to + k] = color[k] }
         n += 1
     }
     image.Image { w: size.0, h: size.1, pixels: px }
 }
-priv fn tga_color(b: [u8], i: u64, wide: u64, indexed: bool, map: u64, entry: u64, colors: u64) -> [u8; 4] fails { image.Error } {
+priv fn tga_color(b: [u8], i: u64, wide: u64, indexed: bool, map: u64, entry: u64, colors: u64, start: u64) -> [u8; 4] fails { image.Error } {
     if !indexed { return tga_pixel(b, i, wide) }
-    let id = b[i].to_u64()
+    if b[i].to_u64() < start { fail .Malformed }
+    let id = b[i].to_u64() - start
     if id >= colors || entry < 2 || map + (id + 1) * entry > b.len() { fail .Malformed }
     tga_pixel(b, map + id * entry, entry)
 }

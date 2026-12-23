@@ -54,7 +54,8 @@ priv fn inspect_file(fd: std.os.Fd, f: Found, root: str, ext: str, mut x: Facts)
                 x.meshes = o.groups.to_u32()
                 x.materials = o.materials.len().to_u32()
                 if o.mesh.bounds() is .Some(box) { x.low = box.0; x.high = box.1; x.flags |= BOXED }
-                x.textures = o.dress(f.path, root, false).to_u32()
+                let l = Load { left: HEAVY / 4 }
+                x.textures = o.dress(f.path, root, false, mut l).to_u32()
             }
         }
         .Audio => audio_facts(fd, f.size, b, f.path, mut x)?,
@@ -177,7 +178,9 @@ priv fn audio_facts(fd: std.os.Fd, size: u64, b: [u8], path: str, mut x: Facts) 
         x.format = "WAV"
         let w = wav_parts(fd, size)?
         x.depth = w.bits.to_u8()
-        length(mut x, w.len / w.frame, w.rate, w.channels)
+        x.note = w.trouble()
+        // Only samples of a known size tell the length. For other codings the file may say it itself.
+        length(mut x, if x.note == "" { w.len / w.frame } else { w.samples }, w.rate, w.channels)
         if w.lost { fail Broken { says: "the sound is cut off" } }
     } else if starts(b, 0, b"fLaC") && b.len() >= 26 {
         x.format = "FLAC"
@@ -214,24 +217,45 @@ priv fn audio_facts(fd: std.os.Fd, size: u64, b: [u8], path: str, mut x: Facts) 
     } else { ask_ffprobe(path, mut x) }
 }
 
-pub struct Wave { pub at: u64, pub len: u64, pub rate: u64, pub channels: u64, pub bits: u64, pub frame: u64, pub float: bool, pub lost: bool }
+/// `coding` is the format number of the file: 1 whole numbers, 3 floats, 6 A-law, 7 mu-law. `samples` is what
+/// the file itself says about its length, or zero.
+pub struct Wave { pub at: u64, pub len: u64, pub rate: u64, pub channels: u64, pub bits: u64, pub frame: u64, pub coding: u64, pub samples: u64, pub lost: bool }
+
+/// Why the samples cannot be read, or nothing.
+pub fn Wave.trouble(w: Wave) -> str {
+    let size = w.frame / w.channels
+    let good = w.frame == size * w.channels && match w.coding { 1 => size >= 1 && size <= 4 && size == (w.bits + 7) / 8, 3 => (size == 4 || size == 8) && size * 8 == w.bits, 6 | 7 => size == 1, _ => false }
+    if good { "" } else { "WAV coding ${w.coding} with ${w.bits} bits is not supported" }
+}
+/// The loudness that one byte of A-law or mu-law stands for, from -1 to 1.
+pub fn law(b: u8, a_law: bool) -> f64 {
+    let x = (if a_law { b ^ 0x55 } else { b ^ 0xff }).to_i64()
+    let (low, step) = (x & 15, (x >> 4) & 7)
+    let v = if !a_law { (((low << 3) + 132) << step) - 132 } else if step == 0 { (low << 4) + 8 } else { ((low << 4) + 264) << (step - 1) }
+    // The top bit means plus in A-law and minus in mu-law.
+    (if (x > 127) == a_law { v } else { 0 - v }).to_f64() / 32768.0
+}
 
 /// Finds the samples of a WAV file.
 pub fn wav_parts(fd: std.os.Fd, size: u64) -> Wave needs { std.sys.Fs } fails { Broken } {
-    let w = Wave { at: 0, len: 0, rate: 0, channels: 0, bits: 0, frame: 0, float: false, lost: false }
+    let w = Wave { at: 0, len: 0, rate: 0, channels: 0, bits: 0, frame: 0, coding: 0, samples: 0, lost: false }
     let at: u64 = 12
     for _ in 0..1024 {
         if at + 8 > size { break }
         let c = cut(fd, at, 8)?
         let n = le32(c.view_of(), 4).to_u64()
         if starts(c.view_of(), 0, b"fmt ") && n >= 16 {
-            let f = cut(fd, at + 8, 16)?
+            let f = cut(fd, at + 8, if n >= 40 { 40 } else { 16 })?
             let v = f.view_of()
             w.channels = le16(v, 2).to_u64()
             w.rate = le32(v, 4).to_u64()
             w.bits = le16(v, 14).to_u64()
             w.frame = le16(v, 12).to_u64()
-            w.float = le16(v, 0) == 3
+            w.coding = le16(v, 0).to_u64()
+            // The long form keeps the real number at the start of an identifier that always ends the same.
+            if w.coding == 65534 && n >= 40 && starts(v, 26, b"\x00\x00\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71") { w.coding = le16(v, 24).to_u64() }
+        } else if starts(c.view_of(), 0, b"fact") && n >= 4 {
+            w.samples = le32(cut(fd, at + 8, 4)?.view_of(), 0).to_u64()
         } else if starts(c.view_of(), 0, b"data") {
             w.at = at + 8
             w.lost = w.at + n > size
@@ -240,7 +264,7 @@ pub fn wav_parts(fd: std.os.Fd, size: u64) -> Wave needs { std.sys.Fs } fails { 
         }
         at += 8 + n + n % 2
     }
-    if w.frame == 0 || w.rate == 0 || w.at == 0 { fail Broken { says: "the WAV header is damaged" } }
+    if w.frame == 0 || w.channels == 0 || w.rate == 0 || w.at == 0 { fail Broken { says: "the WAV header is damaged" } }
     w
 }
 
