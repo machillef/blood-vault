@@ -27,7 +27,9 @@ class Box:
         self.dir = base / name
         self.art = self.dir / "art"
         shutil.copytree(base / "made", self.art, symlinks=True)
-        self.env = dict(os.environ, BLOOD_VAULT_HOME=str(self.dir / "vault"))
+        self.log = self.dir / "state/usage.jsonl"
+        self.env = dict(os.environ, BLOOD_VAULT_HOME=str(self.dir / "vault"), BLOOD_VAULT_LOG_FILE=str(self.log))
+        self.env.pop("BLOOD_VAULT_NO_LOG", None)
 
     def raw(self, *args, stdin=None, env=None):
         return subprocess.run([VAULT, *map(str, args)], input=stdin, capture_output=True, env=env or self.env, timeout=60)
@@ -329,7 +331,7 @@ def command_line_and_mcp_agree(b):
     lines = b.raw("mcp", stdin=b'{"jsonrpc":"2.0","id":"a","method":"tools/list"}\nnot json\n[]\n{"jsonrpc":"2.0","id":2,"method":"no/such"}\n\n{"jsonrpc":"2.0","id":3,"method":"ping"}').stdout.splitlines()
     got = [json.loads(x) for x in lines]
     tools = {t["name"]: t for t in got[0]["result"]["tools"]}
-    assert set(tools) == {"scan", "refresh", "search", "inspect", "preview", "contact-sheet", "duplicates", "tag", "stats"}
+    assert set(tools) == {"scan", "refresh", "search", "inspect", "preview", "contact-sheet", "duplicates", "tag", "stats", "usage"}
     assert [g.get("error", {}).get("code") for g in got[1:]] == [-32700, -32600, -32601, None], got[1:]
     usage = b.raw("help").stdout.decode()
     for n, t in tools.items():
@@ -438,6 +440,133 @@ def a_broken_vault(b):
     state.write_text("{ broken")
     b.fails("scan", b.art)
     assert state.read_text() == "{ broken"
+
+
+FIELDS = ["ts", "tool", "surface", "cmd", "ms", "ok", "err", "count"]
+
+
+def noted(b, path=None):
+    """The lines of the usage record, each checked for its shape."""
+    lines = [json.loads(x) for x in (path or b.log).read_text().splitlines()]
+    for x in lines:
+        assert list(x) == FIELDS and x["tool"] == "blood-vault" and x["surface"] in ("cli", "mcp") and x["ok"] == (x["err"] == ""), x
+        assert all(type(x[k]) is int and x[k] >= 0 for k in ("ts", "ms", "count")) and abs(x["ts"] / 1000 - time.time()) < 120, x
+    return lines
+
+
+@test
+def every_command_is_noted(b):
+    calls = [("scan", {"roots": [str(b.art)]}, ["scan", b.art], ""), ("search", {"query": "crate"}, ["search", "crate"], ""), ("search", {"query": "crate", "limit": 0}, ["search", "crate", "--limit", 0], ""),
+             ("stats", {}, ["stats"], ""), ("duplicates", {}, ["duplicates"], ""), ("refresh", {}, ["refresh"], ""), ("preview", {"path": "models/crate.glb", "size": 64}, ["preview", "models/crate.glb", "--size", 64], ""),
+             ("contact-sheet", {"kind": ["model"], "limit": 1, "cell": 64}, ["contact-sheet", "--kind", "model", "--limit", 1, "--cell", 64], ""), ("tag", {"paths": ["models/crate.glb"], "add": ["t"]}, ["tag", "models/crate.glb", "--add", "t"], ""),
+             ("inspect", {"path": "nope.png"}, ["inspect", "nope.png"], "no_asset"), ("inspect", {}, ["inspect"], "bad_argument"), ("search", {"colour": "red"}, ["search", "--colour", "red"], "bad_argument"),
+             ("search", {"min_width": "wide"}, ["search", "--min-width", "wide"], "bad_argument"), ("crate", {}, ["crate"], "bad_command"), ("usage", {}, ["usage"], "")]
+    for _, _, line, _ in calls: b.raw(*line)
+    b.mcp([(n, a) for n, a, _, _ in calls])
+    got = noted(b)
+    assert [(x["surface"], x["err"]) for x in got] == [(s, e) for s in ("cli", "mcp") for *_, e in calls], got
+    names = [n if n != "crate" else "unknown" for n, *_ in calls]
+    assert [x["cmd"] for x in got] == names * 2
+    assert [x["count"] for x in got[:15]] == [x["count"] for x in got[15:]], got
+    files, crates = b.ask("stats")["files"], b.ask("search", "crate")["total"]
+    assert [x["count"] for x in got[:3]] == [files, crates, crates] and crates > 0
+    # Help, the version and the start of a server are no commands.
+    before = b.log.read_bytes()
+    for line in ([], ["--help"], ["search", "--help"], ["help", "scan"], ["--version"]): assert b.raw(*line).returncode == 0
+    b.mcp([])
+    assert b.log.read_bytes() == before
+
+
+@test
+def the_usage_record_tells_nothing_private(b):
+    secret = b.dir / "zq_folder"
+    secret.mkdir()
+    shutil.copy(b.art / "models/crate.glb", secret / "zq_file.glb")
+    calls = [("scan", {"roots": [str(secret)]}, ["scan", secret]), ("search", {"query": "zq_words", "under": "/zq_under", "tags": ["zq_tag"]}, ["search", "zq_words", "--under", "/zq_under", "--tags", "zq_tag"]),
+             ("tag", {"paths": ["zq_file.glb"], "add": ["zq_tag"]}, ["tag", "zq_file.glb", "--add", "zq_tag"]), ("inspect", {"path": "zq_file.glb"}, ["inspect", "zq_file.glb"]), ("inspect", {"path": "zq_none"}, ["inspect", "zq_none"]),
+             ("preview", {"path": "zq_file.glb", "size": 64, "out": str(b.dir / "zq_out.png")}, ["preview", "zq_file.glb", "--size", 64, "--out", b.dir / "zq_out.png"]),
+             ("contact-sheet", {"title": "zq_title", "cell": 64}, ["contact-sheet", "--title", "zq_title", "--cell", 64]), ("zq_command", {"zq_name": 1}, ["zq_command", "--zq-name", "1"]),
+             ("search", {"zq_name": "zq_value"}, ["search", "--zq-name", "zq_value"]), ("search", {"sort": "zq_sort"}, ["search", "--sort", "zq_sort"]), ("scan", {"roots": ["/zq_missing"]}, ["scan", "/zq_missing"])]
+    for _, _, line in calls: b.raw(*line)
+    b.mcp([(n, a) for n, a, _ in calls])
+    assert len(noted(b)) == 2 * len(calls)
+    body = b.log.read_text()
+    assert "zq" not in body.lower() and "/" not in body, body
+
+
+@test
+def the_usage_record_never_gets_in_the_way(b):
+    b.ask("scan", b.art)
+    want = b.ask("search", "crate")
+    lines = lambda: len(noted(b))
+    n = lines()
+    for off, more in (("1", 0), ("yes", 0), ("0", 1), ("", 1)):
+        assert b.raw("search", "crate", env=b.env | {"BLOOD_VAULT_NO_LOG": off}).returncode == 0
+        b.mcp([("search", {"query": "crate"})], env=b.env | {"BLOOD_VAULT_NO_LOG": off})
+        n += 2 * more
+        assert lines() == n, off
+    # Places that cannot take a line: a folder, a pipe nobody reads, a file above, no rights, none at all.
+    os.mkfifo(b.dir / "pipe")
+    (b.dir / "locked").mkdir()
+    (b.dir / "locked").chmod(0o500)
+    (b.dir / "readonly").write_text("")
+    (b.dir / "readonly").chmod(0o400)
+    homeless = {k: v for k, v in b.env.items() if k not in ("HOME", "XDG_STATE_HOME", "BLOOD_VAULT_LOG_FILE")}
+    for env in [b.env | {"BLOOD_VAULT_LOG_FILE": str(p)} for p in (b.dir, b.dir / "pipe", b.log / "x/usage.jsonl", b.dir / "locked/x/usage.jsonl", b.dir / "readonly", "/dev/full")] + [homeless]:
+        p = b.raw("search", "crate", "--json", env=env)
+        assert p.returncode == 0 and p.stderr == b"" and json.loads(p.stdout) == want, p
+        assert not b.mcp([("search", {"query": "crate"})], env=env)[0].get("isError")
+        assert json.loads(b.raw("usage", env=env).stdout)["calls"] == 0
+    (b.dir / "locked").chmod(0o700)
+
+
+@test
+def the_usage_record_is_private(b):
+    env = {k: v for k, v in b.env.items() if k != "BLOOD_VAULT_LOG_FILE"}
+    old = os.umask(0)
+    try:
+        for more, top in (({"XDG_STATE_HOME": str(b.dir / "s1")}, "s1"), ({"XDG_STATE_HOME": "", "HOME": str(b.dir / "h")}, "h/.local/state"), ({"XDG_STATE_HOME": "relative", "HOME": str(b.dir / "i")}, "i/.local/state")):
+            b.raw("stats", env=env | more)
+            f = b.dir / top / "blood-vault/usage.jsonl"
+            assert len(noted(b, f)) == 1 and stat.S_IMODE(f.stat().st_mode) == 0o600 and stat.S_IMODE(f.parent.stat().st_mode) == 0o700
+    finally:
+        os.umask(old)
+
+
+@test
+def usage_lines_stay_whole(b):
+    b.ask("scan", b.art)
+    b.log.unlink()
+    with concurrent.futures.ThreadPoolExecutor(12) as pool:
+        jobs = [pool.submit(b.mcp, [("search", {"query": "crate"})] * 50) if i % 4 == 0 else pool.submit(b.raw, "search", "robot") for i in range(48)]
+        for j in jobs: j.result()
+    got = noted(b)
+    assert len(got) == 12 * 50 + 36 and sum(x["surface"] == "mcp" for x in got) == 600
+
+
+@test
+def usage_adds_up_the_same_both_ways(b):
+    now = int(time.time() * 1000)
+    rnd = random.Random(5)
+    rows = [dict(ts=now - rnd.randrange(20 * 86_400_000), tool="blood-vault", surface=rnd.choice(["cli", "mcp"]), cmd=rnd.choice(["search", "inspect", "preview"]), ms=rnd.randrange(500), ok=True, err="", count=1) for _ in range(501)]
+    for x in rows[::7]: x.update(ok=False, err=rnd.choice(["no_asset", "bad_argument"]))
+    b.log.parent.mkdir()
+    b.log.write_text("".join(json.dumps(x) + "\n" for x in rows) + '{"ts":1,"to')
+
+    def want(rows):
+        def tally(rows):
+            ms = sorted(x["ms"] for x in rows)
+            return dict(calls=len(ms), failed=sum(not x["ok"] for x in rows), median_ms=(ms[(len(ms) - 1) // 2] + ms[len(ms) // 2]) / 2, p95_ms=ms[-(-len(ms) * 95 // 100) - 1])
+
+        count = lambda key, rows: {k: sum(x[key] == k for x in rows) for k in {x[key] for x in rows}}
+        return tally(rows) | count("surface", rows) | dict(commands={c: tally([x for x in rows if x["cmd"] == c]) for c in count("cmd", rows)}, errors=count("err", [x for x in rows if not x["ok"]]), unreadable_lines=1)
+
+    env = b.env | {"BLOOD_VAULT_NO_LOG": "1"}
+    for days in (None, 7, 2.5):
+        line = json.loads(b.raw("usage", *(["--days", days] if days else []), env=env).stdout)
+        tool = json.loads(b.mcp([("usage", {"days": days} if days else {})], env=env)[0]["content"][0]["text"])
+        assert line == tool == want([x for x in rows if not days or x["ts"] >= now - days * 86_400_000]), (days, line)
+    assert "days" in b.fails("usage", "--days", "week")
 
 
 @test

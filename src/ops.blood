@@ -9,9 +9,31 @@ const CACHE_MOST: u64 = 536870912
 
 pub bundle Machine = { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks }
 
-pub fn run(name: str, v: std.json.Value) -> Reply needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { Fault } {
-    let t = tool(name)?
+/// The arguments as they arrive: words from the command line, or an object from an MCP client.
+pub enum Given { Line(Vec<str>), Object(std.json.Value) }
+
+/// Runs a command and notes how it went. `surface` is cli or mcp.
+pub fn run(surface: str, name: str, given: Given) -> Reply needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { Fault } {
+    let began = std.sys.Clock.now()
+    // What is no command may be anything, such as a search with its command forgotten.
+    let cmd = "unknown"
+    let done = try {
+        let t = tool(name)?
+        cmd = t.name.clone()
+        work(t, match given { .Line(xs) => read_args(t, xs)?, .Object(v) => v.clone() })?
+    }
+    let (err, found) = match done {
+        .Ok(r) => ("", number(r.data, "total", number(r.data, "files", 0))),
+        .Err(f) => (f.code.clone(), 0u64),
+    }
+    note(log_line(std.sys.Clock.wall().ns / 1_000_000, surface, cmd, (std.sys.Clock.now() - began + 500_000) / 1_000_000, err, found))
+    done?
+}
+
+priv fn work(t: Tool, v: std.json.Value) -> Reply needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { Fault } {
     fits(t, v)?
+    let name = t.name.clone()
+    if name == "usage" { return Reply { data: usage(v) } }
     let p = place()?
     match name {
         "scan" => Reply { data: scan(p, v)? }

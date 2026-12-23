@@ -12,7 +12,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 VAULT, MAKER = REPO / "build/blood-vault", REPO / "build/fixtures"
 base = Path(tempfile.mkdtemp(prefix="blood-vault-bench-"))
-env = dict(os.environ, BLOOD_VAULT_HOME=str(base / "vault"))
+env = dict(os.environ, BLOOD_VAULT_HOME=str(base / "vault"), BLOOD_VAULT_LOG_FILE=str(base / "state/usage.jsonl"))
 
 
 def run(*args):

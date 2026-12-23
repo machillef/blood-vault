@@ -51,6 +51,8 @@ duplicates: Exact copies by content hash, the most wasteful first. Links to the 
   add words Tags to add.
   remove words Tags to remove.
 stats: What the vault holds: folders, number and size of each kind, copies, damaged files, all tags, and when it was last refreshed.
+usage: How this program is used: number of calls, from the command line and through MCP, for each command, failures by code, and the time they take. Counts only; paths, words and tags are never recorded.
+  days number Only the last so many days. Defaults to all.
 """
 
 const FILTERS: str = """

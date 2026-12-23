@@ -139,6 +139,29 @@ test "a model may use only so much" {
     assert third is .Some(_)
 }
 
+test "a usage line has the agreed fields and nothing else" {
+    assert log_line(1700000000123, "cli", "search", 7, "", 42) == "{\"ts\":1700000000123,\"tool\":\"blood-vault\",\"surface\":\"cli\",\"cmd\":\"search\",\"ms\":7,\"ok\":true,\"err\":\"\",\"count\":42}\n"
+    assert log_line(5, "mcp", "inspect", 0, "no_match", 0).contains("\"ok\":false,\"err\":\"no_match\"")
+}
+
+test "usage adds up" {
+    let lines = ""
+    // 1 to 20 ms, the first ten of them old.
+    for i in 1u64..=20 { lines.push(log_line(if i <= 10 { 100 } else { 200 }, if i % 4 == 0 { "mcp" } else { "cli" }, if i % 2 == 0 { "search" } else { "inspect" }, i, if i % 5 == 0 { "no_match" } else { "" }, 1)) }
+    lines.push("{\"ts\":200,\"tool\"\n\nnot json\n")
+    let all = summary(lines, 0)
+    assert number(all, "calls", 0) == 20 && number(all, "failed", 0) == 4 && number(all, "cli", 0) == 15 && number(all, "mcp", 0) == 5
+    assert at(all, "median_ms").encode() == "10.5"
+    assert number(all, "p95_ms", 0) == 19
+    assert number(at(all, "errors"), "no_match", 0) == 4
+    assert number(at(at(all, "commands"), "search"), "calls", 0) == 10
+    assert number(all, "unreadable_lines", 0) == 2
+    let late = summary(lines, 150)
+    assert number(late, "calls", 0) == 10 && at(late, "median_ms").encode() == "15.5"
+    let none = summary("", 0)
+    assert number(none, "calls", 9) == 0 && at(none, "median_ms").is_null()
+}
+
 test "text fits its room" {
     let s = fitted("a_very_long_file_name_for_a_small_cell.png", 10.0, 90.0)
     assert text_width(s, 10.0) <= 90.0

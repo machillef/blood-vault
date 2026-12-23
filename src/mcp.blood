@@ -92,7 +92,7 @@ priv fn block(kind: str, key: str, body: str) -> std.json.ObjectBuilder {
 priv fn call(name: str, args: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
     let o = std.json.object()
     try {
-        let reply = run(name, args)?
+        let reply = run("mcp", name, .Object(args.clone()))?
         let blocks: Vec<std.json.Value> = [block("text", "text", reply.data.encode()).finish()]
         if reply.picture is .Some(path) {
             let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail Fault { code: "no_picture", says: "$path cannot be read" } }

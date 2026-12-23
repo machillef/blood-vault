@@ -1,0 +1,113 @@
+/// A private record of which commands run, how long they take and how they fail. It holds no path, no
+/// search word and no tag, so nothing in it says what the files are.
+namespace vault
+
+/// Where the record is, or "" when there is no place for it.
+priv fn log_path() -> str needs { std.sys.Env } {
+    let given = std.sys.Env.var("BLOOD_VAULT_LOG_FILE") ?? ""
+    if given != "" { return given }
+    let state = std.sys.Env.var("XDG_STATE_HOME") ?? ""
+    if !state.starts_with("/") {
+        let home = std.sys.Env.var("HOME") ?? ""
+        if home == "" { return "" }
+        state = "$home/.local/state"
+    }
+    "$state/blood-vault/usage.jsonl"
+}
+
+/// One line of the record. `cmd` comes from the table of commands, never from what was typed.
+pub fn log_line(ts: i64, surface: str, cmd: str, ms: u64, err: str, found: u64) -> str {
+    let o = std.json.object()
+    o.push("ts", std.json.Value.from_i64(ts))
+    o.push("tool", text("blood-vault"))
+    o.push("surface", text(surface))
+    o.push("cmd", text(cmd))
+    o.push("ms", count(ms))
+    o.push("ok", flag(err == ""))
+    o.push("err", text(err))
+    o.push("count", count(found))
+    "${o.finish().encode()}\n"
+}
+
+/// Adds a line. A record that cannot be written is no reason to fail, or to say anything.
+pub fn note(line: str) needs { std.sys.Fs, std.sys.Env } {
+    let off = std.sys.Env.var("BLOOD_VAULT_NO_LOG") ?? ""
+    let path = log_path()
+    if off != "" && off != "0" || path == "" { return }
+    let made = try private_dir(std.path.parent(path) ?? ".")
+    if made is .Err(_) { return }
+    // Opening a pipe would wait for its reader.
+    if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).ok() is .Some(st) { if !(st.kind is .File) { return } }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Append, 384) catch { std.sys.IoError { .. } => return }
+    // One short write at the end of the file, so lines of other processes stay whole.
+    let _ = try std.sys.Fs.write_all(fd, std.bytes.of_str(line))
+    std.sys.Fs.close_quiet(move fd)
+}
+
+struct Tally { times: Vec<u64> = [], failed: u64 = 0 }
+priv fn Tally.fill(mut t: Tally, mut o: std.json.ObjectBuilder) {
+    t.times.sort()
+    let n = t.times.len()
+    o.push("calls", count(n))
+    o.push("failed", count(t.failed))
+    if n == 0 { return }
+    o.push("median_ms", real((t.times[(n - 1) / 2] + t.times[n / 2]).to_f64() / 2.0))
+    o.push("p95_ms", count(t.times[(n * 95 + 99) / 100 - 1]))
+}
+
+/// What the lines from `since` on add up to.
+pub fn summary(lines: str, since: i64) -> std.json.Value {
+    let all = Tally {}
+    let by: Map<str, Tally> = Map.new()
+    let ways: Map<str, u64> = Map.new()
+    let errors: Map<str, u64> = Map.new()
+    let bad: u64 = 0
+    for line in std.text.lines(lines) {
+        if line == "" { continue }
+        let v = std.json.Value.parse(line) ?? .Null
+        let ts = at(v, "ts").as_i64() ?? -1
+        let (cmd, way, ms) = (word(v, "cmd"), word(v, "surface"), number(v, "ms", 1 << 40))
+        // A line that a full disk cut off.
+        if ts < 0 || cmd == "" || (way != "cli" && way != "mcp") || ms >= 1 << 40 || !at(v, "ok").is_bool() { bad += 1; continue }
+        if ts < since { continue }
+        let one = by.get(cmd) ?? Tally {}
+        one.times.push(ms)
+        all.times.push(ms)
+        ways.insert(way.clone(), (ways.get(way) ?? 0) + 1)
+        if !yes(v, "ok") {
+            one.failed += 1
+            all.failed += 1
+            let err = word(v, "err")
+            errors.insert(err.clone(), (errors.get(err) ?? 0) + 1)
+        }
+        by.insert(cmd, one)
+    }
+    let o = std.json.object()
+    all.fill(mut o)
+    o.push("cli", count(ways.get("cli") ?? 0))
+    o.push("mcp", count(ways.get("mcp") ?? 0))
+    let commands = std.json.object()
+    let names = by.keys()
+    names.sort()
+    for name in names {
+        let one = by.get(name) ?? Tally {}
+        let c = std.json.object()
+        one.fill(mut c)
+        commands.push(name, c.finish())
+    }
+    o.push("commands", commands.finish())
+    let faults = std.json.object()
+    let codes = errors.keys()
+    codes.sort()
+    for code in codes { faults.push(code, count(errors.get(code) ?? 0)) }
+    o.push("errors", faults.finish())
+    if bad > 0 { o.push("unreadable_lines", count(bad)) }
+    o.finish()
+}
+
+pub fn usage(v: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let since: i64 = 0
+    if at(v, "days").as_f64() is .Some(days) { since = std.sys.Clock.wall().ns / 1_000_000 - (days.min(36500.0) * 86_400_000.0).to_i64() }
+    let raw = std.sys.Fs.read_regular_bounded(log_path(), 1_073_741_824) catch { _ => std.bytes.Bytes.new() }
+    summary(std.text.from_utf8_lossy(raw.view_of()), since)
+}
