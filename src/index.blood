@@ -1,0 +1,311 @@
+/// The index file: fixed records sorted by root and path, then two heaps of text. It is mapped, never
+/// parsed, so a search starts at once however large the vault is. A new version replaces the file in one
+/// step, so readers keep the view they opened.
+namespace vault
+
+const MAGIC: [u8; 8] = b"BVAULT03"
+const HEAD: u64 = 64
+pub const REC: u64 = 192
+
+// Places in a record.
+const REL: u64 = 0
+const TEXT: u64 = 8
+/// Where the file name starts and ends in the search text. The rest of the text is clip names.
+const NAME: u64 = 16
+const NAME_END: u64 = 20
+const EXTRA: u64 = 24
+const ROOT: u64 = 32
+const KIND: u64 = 36
+const FLAGS: u64 = 37
+const CHANNELS: u64 = 38
+const DEPTH: u64 = 39
+pub const SIZE: u64 = 40
+pub const MTIME: u64 = 48
+pub const CTIME: u64 = 56
+pub const INO: u64 = 64
+pub const DEV: u64 = 72
+pub const HASH: u64 = 80
+const FORMAT: u64 = 96
+pub const WIDTH: u64 = 104
+pub const HEIGHT: u64 = 108
+const MESHES: u64 = 112
+const NODES: u64 = 116
+const MATERIALS: u64 = 120
+const TEXTURES: u64 = 124
+const VERTICES: u64 = 128
+pub const TRIANGLES: u64 = 132
+const CLIPS: u64 = 136
+pub const MILLIS: u64 = 140
+const RATE: u64 = 144
+const LINES: u64 = 148
+const BOX: u64 = 152
+
+pub const ALPHA: u8 = 1
+pub const BOXED: u8 = 2
+pub const TWIN: u8 = 4
+pub const DAMAGED: u8 = 8
+pub const LINKED: u8 = 16
+pub const HASHED: u8 = 32
+
+/// What the extractors learn about a file. Zero means unknown or not fitting.
+pub struct Facts {
+    pub kind: Kind = .Other
+    /// At most eight letters, from the content where it says so.
+    pub format: str = ""
+    pub flags: u8 = 0
+    pub channels: u8 = 0
+    pub depth: u8 = 0
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub meshes: u32 = 0
+    pub nodes: u32 = 0
+    pub materials: u32 = 0
+    pub textures: u32 = 0
+    pub vertices: u32 = 0
+    pub triangles: u32 = 0
+    pub clips: Vec<str> = []
+    pub millis: u32 = 0
+    pub rate: u32 = 0
+    pub lines: u32 = 0
+    pub low: [f32; 3] = [0.0; 3]
+    pub high: [f32; 3] = [0.0; 3]
+    /// What is wrong with the file, or what could not be read.
+    pub note: str = ""
+}
+
+/// A file as the walk found it.
+pub struct Found { pub root: u32, pub rel: str, pub path: str, pub size: u64, pub mtime: i64, pub ctime: i64, pub ino: u64, pub dev: u64, pub linked: bool }
+
+pub struct Asset { pub root: u32, pub path: str, pub rel: str, pub size: u64, pub mtime: i64, pub hash: str, pub facts: Facts }
+
+pub linear struct Index { priv map: std.ReadMap, pub n: u64, pub roots: Vec<str>, pub stamp: i64 }
+
+@inline(always)
+priv fn u32_at(b: [u8], i: u64) -> u32 { std.bytes.load_u32_le(b, i) }
+@inline(always)
+priv fn u64_at(b: [u8], i: u64) -> u64 { std.bytes.load_u32_le(b, i).to_u64() | (std.bytes.load_u32_le(b, i + 4).to_u64() << 32) }
+
+/// Whether every place that the file names lies inside it, so that damage cannot lead a reader astray.
+priv fn sound(b: [u8]) -> bool {
+    let len = b.len()
+    if len < HEAD || !b[0..8].eq(MAGIC) || u64_at(b, 8) != len { return false }
+    let (n, heap, texts, names, roots) = (u64_at(b, 16), u64_at(b, 24), u64_at(b, 32), u64_at(b, 40), u64_at(b, 48))
+    if n > len / REC || heap != HEAD + n * REC || heap > texts || texts > names || names > len { return false }
+    let at = names
+    for _ in 0..roots {
+        if at + 4 > len || at + 4 + u32_at(b, at).to_u64() > len { return false }
+        at += 4 + u32_at(b, at).to_u64()
+    }
+    let next: u64 = 0
+    for i in 0..n {
+        let o = HEAD + i * REC
+        let (from, size) = (u32_at(b, o + TEXT).to_u64(), u32_at(b, o + TEXT + 4).to_u64())
+        // Texts follow each other in the order of the records, with a zero after each.
+        if from != next || texts + from + size >= names { return false }
+        next = from + size + 1
+        if u32_at(b, o + NAME) > u32_at(b, o + NAME_END) || u32_at(b, o + NAME_END).to_u64() > size { return false }
+        for part in [REL, EXTRA] { if heap + u32_at(b, o + part).to_u64() + u32_at(b, o + part + 4).to_u64() > texts { return false } }
+        if u32_at(b, o + ROOT).to_u64() >= roots || b[o + KIND] > 10 { return false }
+    }
+    true
+}
+
+/// Opens the index. A missing, foreign or damaged file gives an empty one.
+pub fn Index.open(p: Place) -> Index needs { std.sys.Fs } {
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(p.index())) catch { std.sys.IoError { .. } => std.ReadMap.empty() }
+    let b = map.view_of()
+    if !sound(b) {
+        let _ = try std.ReadMap.close(move map)
+        return Index { map: std.ReadMap.empty(), n: 0, roots: [], stamp: 0 }
+    }
+    let roots: Vec<str> = []
+    let i = u64_at(b, 40)
+    for _ in 0..u64_at(b, 48) {
+        let size = u32_at(b, i).to_u64()
+        roots.push(std.text.from_utf8_lossy(b[i + 4..i + 4 + size]))
+        i += 4 + size
+    }
+    let n = u64_at(b, 16)
+    let stamp = u64_at(b, 56).to_i64()
+    Index { map: move map, n, roots, stamp }
+}
+pub fn Index.close(move ix: Index) {
+    let Index { map, .. } = move ix
+    let _ = try std.ReadMap.close(move map)
+}
+pub fn Index.bytes(ix: Index) -> [u8] from { ix } { ix.map.view_of() }
+
+@inline
+pub fn Index.n32(ix: Index, i: u64, field: u64) -> u32 { u32_at(ix.bytes(), HEAD + i * REC + field) }
+@inline
+pub fn Index.n64(ix: Index, i: u64, field: u64) -> u64 { u64_at(ix.bytes(), HEAD + i * REC + field) }
+@inline
+pub fn Index.kind(ix: Index, i: u64) -> u64 { ix.bytes()[HEAD + i * REC + KIND].to_u64() }
+@inline
+pub fn Index.flags(ix: Index, i: u64) -> u8 { ix.bytes()[HEAD + i * REC + FLAGS] }
+@inline
+pub fn Index.root(ix: Index, i: u64) -> u64 { ix.n32(i, ROOT).to_u64() }
+priv fn Index.part(ix: Index, i: u64, field: u64) -> [u8] from { ix } {
+    let at = ix.n32(i, field).to_u64() + u64_at(ix.bytes(), if field == TEXT { 32 } else { 24 })
+    ix.bytes()[at..at + ix.n32(i, field + 4).to_u64()]
+}
+pub fn Index.rel(ix: Index, i: u64) -> [u8] from { ix } { ix.part(i, REL) }
+/// Lower case path inside the root, then clip names.
+pub fn Index.text(ix: Index, i: u64) -> [u8] from { ix } { ix.part(i, TEXT) }
+pub fn Index.name(ix: Index, i: u64) -> (u64, u64) { (ix.n32(i, NAME).to_u64(), ix.n32(i, NAME_END).to_u64()) }
+/// All search texts in record order, and where each starts.
+pub fn Index.texts(ix: Index) -> [u8] from { ix } { ix.bytes()[u64_at(ix.bytes(), 32)..u64_at(ix.bytes(), 40)] }
+pub fn Index.text_start(ix: Index, i: u64) -> u64 { ix.n32(i, TEXT).to_u64() }
+pub fn Index.path(ix: Index, i: u64) -> str { joined(ix.roots[ix.root(i)], std.text.from_utf8_lossy(ix.rel(i))) }
+pub fn joined(root: str, rel: str) -> str { if root == "/" { "/$rel" } else { "$root/$rel" } }
+
+/// The record of a path inside a root.
+pub fn Index.find(ix: Index, root: u64, rel: [u8]) -> Option<u64> {
+    let (lo, hi) = (0u64, ix.n)
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let r = ix.root(mid)
+        let order = if r != root { r.cmp(root) } else { std.bytes.cmp(ix.rel(mid), rel) }
+        if order is .Less { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < ix.n && ix.root(lo) == root && ix.rel(lo).eq(rel) { .Some(lo) } else { .None }
+}
+/// The record of an absolute path.
+pub fn Index.locate(ix: Index, path: str) -> Option<u64> {
+    for r in 0..ix.roots.len() {
+        let root = ix.roots[r]
+        if path != root && inside(path, root) {
+            let hit = ix.find(r, std.bytes.of_str(path[(if root == "/" { 1 } else { root.len() + 1 })..]))
+            if hit is .Some(_) { return hit }
+        }
+    }
+    .None
+}
+
+pub fn Index.asset(ix: Index, i: u64) -> Asset {
+    let b = ix.bytes()
+    let o = HEAD + i * REC
+    let name: str = ""
+    for k in 0..8 { let c = b[o + FORMAT + k]; if c > 0 { name.push(std.text.from_utf8_lossy(b[o + FORMAT + k..o + FORMAT + k + 1])) } }
+    let extra = std.text.from_utf8_lossy(ix.part(i, EXTRA))
+    let cut = extra.find("\0") ?? extra.len()
+    let f = Facts {
+        kind: Kind.of(ix.kind(i)), format: name, flags: b[o + FLAGS], channels: b[o + CHANNELS], depth: b[o + DEPTH],
+        width: u32_at(b, o + WIDTH), height: u32_at(b, o + HEIGHT), meshes: u32_at(b, o + MESHES), nodes: u32_at(b, o + NODES),
+        materials: u32_at(b, o + MATERIALS), textures: u32_at(b, o + TEXTURES), vertices: u32_at(b, o + VERTICES), triangles: u32_at(b, o + TRIANGLES),
+        millis: u32_at(b, o + MILLIS), rate: u32_at(b, o + RATE), lines: u32_at(b, o + LINES),
+        note: if cut < extra.len() { extra[cut + 1..].clone() } else { "" },
+    }
+    if cut > 0 {
+        let names = extra[..cut].clone()
+        f.clips = [c.clone() for c in names.split("\n")]
+    }
+    for k in 0..3 {
+        f.low[k] = std.f32.from_bits(u32_at(b, o + BOX + k * 4))
+        f.high[k] = std.f32.from_bits(u32_at(b, o + BOX + 12 + k * 4))
+    }
+    let hash: str = ""
+    if f.flags & HASHED != 0 { for k in 0..16 { hash.push(hex(b[o + HASH + k])) } }
+    let rel = std.text.from_utf8_lossy(ix.rel(i))
+    Asset { root: ix.n32(i, ROOT), path: ix.path(i), rel, size: ix.n64(i, SIZE), mtime: ix.n64(i, MTIME).to_i64(), hash, facts: f }
+}
+pub fn hex(b: u8) -> str {
+    let digits = "0123456789abcdef"
+    let (h, l) = ((b >> 4).to_u64(), (b & 15).to_u64())
+    "${digits[h..h + 1]}${digits[l..l + 1]}"
+}
+
+/// Collects records in order and writes them out.
+pub struct Builder { pub recs: std.bytes.Bytes, heap: std.bytes.Bytes, texts: std.bytes.Bytes, pub n: u64 }
+
+pub fn Builder.new() -> Builder { Builder { recs: std.bytes.Bytes.new(), heap: std.bytes.Bytes.new(), texts: std.bytes.Bytes.new(), n: 0 } }
+
+pub fn Builder.push(mut w: Builder, f: Found, x: Facts) {
+    let rel = std.bytes.of_str(f.rel)
+    let low = std.text.lower(f.rel)
+    let clips = std.text.join(x.clips, "\n")
+    let at = w.recs.len()
+    w.recs.resize(at + REC, 0)
+    w.put(at + REL, w.heap.len()); w.put(at + REL + 4, rel.len())
+    w.heap.push_bytes(rel)
+    w.put(at + TEXT, w.texts.len())
+    w.put(at + NAME, low.len() - leaf(low).len()); w.put(at + NAME_END, low.len())
+    w.texts.push_str(low)
+    if clips != "" { w.texts.push_byte('\n'); w.texts.push_str(std.text.lower(clips)) }
+    w.put(at + TEXT + 4, w.texts.len() - w.word(at + TEXT))
+    // A break between texts, so that no match can span two files.
+    w.texts.push_byte(0)
+    w.put(at + EXTRA, w.heap.len())
+    w.heap.push_str(clips)
+    if x.note != "" { w.heap.push_byte(0); w.heap.push_str(x.note) }
+    w.put(at + EXTRA + 4, w.heap.len() - w.word(at + EXTRA))
+    w.put(at + ROOT, f.root.to_u64())
+    let bytes: [u8; 4] = [x.kind.id().to_u8(), x.flags | (if f.linked { LINKED } else { 0 }), x.channels, x.depth]
+    for k in 0..4 { w.byte(at + KIND + k, bytes[k]) }
+    let wide: [u64; 5] = [f.size, f.mtime.to_u64(), f.ctime.to_u64(), f.ino, f.dev]
+    for k in 0..5 { w.put(at + SIZE + k * 8, wide[k]); w.put(at + SIZE + k * 8 + 4, wide[k] >> 32) }
+    let format = std.bytes.of_str(x.format)
+    for k in 0..std.num.min(format.len(), 8) { w.byte(at + FORMAT + k, format[k]) }
+    let facts: [u32; 12] = [x.width, x.height, x.meshes, x.nodes, x.materials, x.textures, x.vertices, x.triangles, x.clips.len().to_u32(), x.millis, x.rate, x.lines]
+    for k in 0..12 { w.put(at + WIDTH + k * 4, facts[k].to_u64()) }
+    for k in 0..3 {
+        w.put(at + BOX + k * 4, x.low[k].to_bits().to_u64())
+        w.put(at + BOX + 12 + k * 4, x.high[k].to_bits().to_u64())
+    }
+    w.n += 1
+}
+/// Takes a record over from an older index.
+pub fn Builder.keep(mut w: Builder, ix: Index, i: u64, root: u32) {
+    let at = w.recs.len()
+    let o = HEAD + i * REC
+    w.recs.push_bytes(ix.bytes()[o..o + REC])
+    w.put(at + REL, w.heap.len())
+    w.heap.push_bytes(ix.part(i, REL))
+    w.put(at + TEXT, w.texts.len())
+    w.texts.push_bytes(ix.part(i, TEXT))
+    w.texts.push_byte(0)
+    w.put(at + EXTRA, w.heap.len())
+    w.heap.push_bytes(ix.part(i, EXTRA))
+    w.put(at + ROOT, root.to_u64())
+    w.n += 1
+}
+@inline
+priv fn Builder.put(mut w: Builder, at: u64, v: u64) { w.recs.put_u32_le(at, v.to_u32()) }
+@inline
+priv fn Builder.byte(mut w: Builder, at: u64, v: u8) {
+    let to = w.recs.slice_mut(at, at + 1)
+    to[0] = v
+}
+priv fn Builder.word(w: Builder, at: u64) -> u64 { u32_at(w.recs.view_of(), at).to_u64() }
+
+pub fn Builder.n64(w: Builder, i: u64, field: u64) -> u64 { u64_at(w.recs.view_of(), i * REC + field) }
+pub fn Builder.flags(w: Builder, i: u64) -> u8 { w.recs.byte(i * REC + FLAGS) }
+pub fn Builder.set_flags(mut w: Builder, i: u64, v: u8) { w.byte(i * REC + FLAGS, v) }
+pub fn Builder.set_hash(mut w: Builder, i: u64, h: [u8; 16]) {
+    for k in 0..16 { w.byte(i * REC + HASH + k, h[k]) }
+}
+pub fn Builder.rel(w: Builder, i: u64) -> str {
+    let at = w.word(i * REC + REL)
+    std.text.from_utf8_lossy(w.heap.view_of()[at..at + w.word(i * REC + REL + 4)])
+}
+pub fn Builder.root(w: Builder, i: u64) -> u64 { w.word(i * REC + ROOT) }
+
+pub fn Builder.save(w: Builder, p: Place, roots: [str], stamp: i64) needs { std.sys.Fs } fails { Fault } {
+    // Text places are 32 bit numbers.
+    if w.heap.len() >> 32 != 0 || w.texts.len() >> 32 != 0 { fail Fault { code: "too_large", says: "the paths of this vault need more than 4 GB", hint: "Use a second vault, or ignore more." } }
+    let heap = HEAD + w.recs.len()
+    let texts = heap + w.heap.len()
+    let names = texts + w.texts.len()
+    let all = std.bytes.Bytes.with_capacity(names + 4096)
+    all.push_bytes(MAGIC)
+    all.push_u64_le(0)
+    for v in [w.n, heap, texts, names, roots.len(), stamp.to_u64()] { all.push_u64_le(v) }
+    all.push_bytes(w.recs.view_of())
+    all.push_bytes(w.heap.view_of())
+    all.push_bytes(w.texts.view_of())
+    for r in roots { all.push_u32_le(r.len().to_u32()); all.push_str(r) }
+    let len = all.len()
+    all.put_u32_le(8, len.to_u32())
+    all.put_u32_le(12, (len >> 32).to_u32())
+    write_private(p.index(), all.view_of())?
+}

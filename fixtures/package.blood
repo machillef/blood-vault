@@ -1,0 +1,9 @@
+/// Makes the synthetic assets for the tests, the benchmarks and the showcase.
+Package {
+    name: "fixtures"
+    entry: "fixtures.main"
+    deps: [
+        Dep { name: "image", source: .Blood }
+        Dep { name: "flac", source: .Blood }
+    ]
+}

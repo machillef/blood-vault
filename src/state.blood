@@ -1,0 +1,124 @@
+/// The vault's own files. The state (roots and tags) is the user's and lives under the data
+/// folder. The index and the pictures can be made again and live under the cache folder.
+namespace vault
+
+pub struct Place { pub data: str, pub cache: str }
+
+/// One indexed folder and how to read it.
+pub struct Root {
+    pub path: str
+    /// Patterns in .gitignore syntax, on top of the ignore files in the folder.
+    pub ignore: Vec<str> = []
+    pub hidden: bool = false
+    pub gitignore: bool = true
+    /// Follow symbolic links that leave the folder.
+    pub follow: bool = false
+    /// Keep build output such as object files.
+    pub noise: bool = false
+}
+
+pub struct State { pub roots: Vec<Root>, pub tags: Map<str, Vec<str>> }
+
+/// BLOOD_VAULT_HOME keeps everything in one folder. Otherwise the XDG folders are used.
+pub fn place() -> Place needs { std.sys.Env } fails { Fault } {
+    let one = std.sys.Env.var("BLOOD_VAULT_HOME") ?? ""
+    if one != "" { return place_in(one) }
+    let home = std.sys.Env.var("HOME") ?? ""
+    let data = std.sys.Env.var("XDG_DATA_HOME") ?? ""
+    let cache = std.sys.Env.var("XDG_CACHE_HOME") ?? ""
+    if home == "" && (data == "" || cache == "") { fail Fault { code: "no_home", says: "HOME is not set", hint: "Set BLOOD_VAULT_HOME to a folder for the vault." } }
+    Place {
+        data: std.path.join(if data.starts_with("/") { data } else { "$home/.local/share" }, "blood-vault"),
+        cache: std.path.join(if cache.starts_with("/") { cache } else { "$home/.cache" }, "blood-vault"),
+    }
+}
+pub fn place_in(dir: str) -> Place { Place { data: dir.clone(), cache: std.path.join(dir, "cache") } }
+
+pub fn Place.index(p: Place) -> str { "${p.cache}/index.bv" }
+pub fn Place.pictures(p: Place) -> str { "${p.cache}/pictures" }
+
+/// Makes a folder that only the user can enter. The folders above it get the usual rights.
+pub fn private_dir(dir: str) needs { std.sys.Fs } fails { Fault } {
+    try {
+        if std.sys.Fs.exists(dir)? { return }
+        std.sys.Fs.make_dir_all(std.path.parent(dir) ?? "/")?
+        std.sys.Fs.create_dir_mode(dir, 448)?
+    } catch { std.sys.IoError { .. } => {
+        // Another process may have made it in the meantime.
+        if !(std.sys.Fs.exists(dir) ?? false) { fail Fault { code: "no_write", says: "cannot create $dir" } }
+    } }
+}
+
+/// Replaces a file in one step. Only the user can read it.
+pub fn write_private(path: str, bytes: [u8]) needs { std.sys.Fs } fails { Fault } {
+    let (pid, nonce) = std.sys.Fs.temp_seed(path)
+    let temp = "$path.$pid-$nonce.tmp"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), .CreateNew, 384) catch { std.sys.IoError { .. } => fail Fault { code: "no_write", says: "cannot write $path" } }
+    let wrote = try std.sys.Fs.write_all(fd, bytes)
+    std.sys.Fs.close_quiet(move fd)
+    let done = if wrote is .Ok(_) { (try std.sys.Fs.rename(temp, path)).is_ok() } else { false }
+    if !done {
+        let _ = try std.sys.Fs.remove(temp)
+        fail Fault { code: "no_write", says: "cannot write $path", hint: "Is the disk full?" }
+    }
+}
+
+/// Holds the vault for one writer. `wait` waits for the other one, otherwise a busy vault is a fault.
+pub fn hold(p: Place, wait: bool) -> std.os.Fd needs { std.sys.Fs } fails { Fault } {
+    private_dir(p.data)?
+    private_dir(p.cache)?
+    let path = "${p.data}/lock"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNoFollow, 384) catch { std.sys.IoError { .. } => fail Fault { code: "no_write", says: "cannot open $path" } }
+    let held = try std.sys.Fs.lock(fd, if wait { .Exclusive } else { .ExclusiveNonBlocking })
+    if held is .Err(_) {
+        std.sys.Fs.close_quiet(move fd)
+        fail Fault { code: "busy", says: "another process is refreshing this vault", hint: "Try again in a moment. Searches keep working meanwhile." }
+    }
+    fd
+}
+
+pub fn State.load(p: Place) -> State needs { std.sys.Fs } fails { Fault } {
+    let path = "${p.data}/vault.json"
+    let out = State { roots: [], tags: Map.new() }
+    if !(std.sys.Fs.exists(path) ?? false) { return out }
+    let bad = Fault { code: "bad_state", says: "$path cannot be read as JSON", hint: "Repair it or move it away. It holds the roots and tags." }
+    let v = std.json.Value.parse(std.sys.Fs.read_text(path)?)? catch { std.sys.IoError { .. } => fail bad, std.Malformed { .. } => fail bad, std.json.Bad { .. } => fail bad }
+    let roots = at(v, "roots")
+    for i in 0..roots.len() {
+        let r = roots.at(i) ?? .Null
+        out.roots.push(Root { path: word(r, "path"), ignore: strings(r, "ignore"), hidden: yes(r, "hidden"), gitignore: at(r, "gitignore").as_bool() ?? true, follow: yes(r, "follow"), noise: yes(r, "noise") })
+    }
+    if at(v, "tags") is .Object { keys, .. } {
+        let tags = at(v, "tags")
+        for i in 0..keys.len() { out.tags.insert(keys.get(i).clone(), strings(tags, keys.get(i))) }
+    }
+    out
+}
+
+pub fn Root.json(r: Root) -> std.json.Value {
+    let o = std.json.object()
+    o.push("path", text(r.path))
+    o.push("ignore", words(r.ignore))
+    o.push("hidden", flag(r.hidden))
+    o.push("gitignore", flag(r.gitignore))
+    o.push("follow", flag(r.follow))
+    o.push("noise", flag(r.noise))
+    o.finish()
+}
+
+pub fn State.save(s: State, p: Place) needs { std.sys.Fs } fails { Fault } {
+    let o = std.json.object()
+    o.push("version", count(1))
+    o.push("roots", list([r.json() for r in s.roots]))
+    let tags = std.json.object()
+    let keys = s.tags.keys()
+    keys.sort()
+    for k in keys { if s.tags.get_view(k) is .Some(t) { tags.push(k, words(t.view_of())) } }
+    o.push("tags", tags.finish())
+    write_private("${p.data}/vault.json", pretty(o.finish()))?
+}
+
+pub fn pretty(v: std.json.Value) -> str { "${std.json.format_pretty(v.encode()) ?? v.encode()}\n" }
+
+/// Whether `path` is `dir` or lies in it.
+pub fn inside(path: str, dir: str) -> bool { path == dir || path.starts_with(if dir == "/" { "/" } else { "$dir/" }) }

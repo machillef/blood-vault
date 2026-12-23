@@ -1,0 +1,152 @@
+/// An original stroke font, drawn for this project, so labels need no font file and no licence.
+/// A glyph is its width, a colon and its strokes. A point is two base 36 digits, x then y: capitals
+/// start at y 0, small letters at 4, the baseline is 12. A stroke that starts with ~ is a smooth curve.
+namespace vault
+
+const GLYPHS: [str; 95] = [
+    "5:", "2:1018 1b1c", "4:0003 3033", "9:201c 706c 0484 0888", "8:~724011032567897b4c0a 404c", "9:0020230300 69898c6c69 800c", "9:~8c243052182c5b87", "2:1013",
+    "6:~50242a5e", "6:~10444a1e", "7:3238 0367 0763", "7:0868 353b", "2:1b0e", "6:0858", "2:1b1c", "6:600c",
+    "7:~3012061a3c5a665230", "5:12303c", "7:~0311305163470c 0c6c", "7:~01306336 ~36693c0b", "8:500878 505c", "7:601006 ~0635683c0b", "7:~5014083c683508", "7:00602c",
+    "7:~3003366330 ~36093c6936", "7:~1c586430043764", "2:1516 1b1c", "2:1516 1b0e", "7:63076b", "7:0666 0a6a", "7:03670b", "7:~02306337 3738 3b3c",
+    "9:~8a5c1a06125074895855355868", "9:0c408c 1878", "9:0c00 ~0040734606 ~0646894c0c", "9:~825012061a5c8a", "9:0c00 ~003072867a3c0c", "8:70000c7c 0656", "8:70000c 0656", "9:~825012061a5c8a 8a8656",
+    "9:000c 808c 0686", "2:101c", "7:~60686b3c0a", "9:000c 8007 358c", "8:000c7c", "b:0c0059a0ac", "9:0c008c80", "9:~4012061a4c7a867240",
+    "8:0c00 ~0040734707", "9:~4012061a4c7a867240 588d", "9:0c00 ~0040734707 478c", "9:~724011032567897b4c0a", "9:0080 404c", "9:~00081b4c7b8880", "9:004c80", "b:002c538ca0",
+    "9:008c 800c", "9:004680 464c", "9:00800c8c", "5:40101e4e", "6:006c", "5:10404e1e", "7:033063", "8:0d7d",
+    "3:0022", "7:646c ~6634083c6a", "7:000c ~0634683c0a", "7:~6634083c6a", "7:606c ~6634083c6a", "7:0868 ~68553415081b3c6a", "5:~5030222c 0444", "7:646d ~6d5f3g0f ~6634083c6a",
+    "7:000c ~07345567 676c", "2:141c 1011", "3:242e ~2e1g0g 2021", "7:000c 6409 276c", "2:101c", "b:040c ~07244557 575c ~577495a7 a7ac", "7:040c ~07345567 676c", "7:~34083c6834",
+    "7:040g ~0634683c0a", "7:646g ~6634083c6a", "5:040c ~072454", "6:~5534151738595b3c0b", "6:212a ~2a3c5b 0454", "7:~04092c4b69 646c", "7:043c64", "b:043c567ca4",
+    "7:046c 640c", "7:043c 641g", "7:04640c6c", "6:50313517393d5e", "2:101e", "6:10313547393d1e", "7:~071526374655",
+]
+const TIMES: str = "7:1559 5519"
+const DOT: str = "4:2728"
+const MORE: str = "9:1b1c 4b4c 7b7c"
+
+priv fn glyph(c: u32) -> str {
+    if c >= 32 && c < 127 { return GLYPHS[c.to_u64() - 32].clone() }
+    match c { 0xd7 => TIMES.clone(), 0xb7 => DOT.clone(), 0x2026 => MORE.clone(), _ => "7:04646c0c04" }
+}
+priv fn digit(c: u8) -> f64 { if c >= 'a' { (c - 'a').to_f64() + 10.0 } else { (c - '0').to_f64() } }
+
+/// How wide a text is when its capitals are `cap` pixels high.
+pub fn text_width(s: str, cap: f64) -> f64 {
+    let x: f64 = 0.0
+    for c in s.chars() { x += digit(glyph(c).byte(0)) + 2.5 }
+    (x - 2.5).max(0.0) * cap / 12.0
+}
+/// The text cut in the middle to fit, since the ends of a file name say the most.
+pub fn fitted(s: str, cap: f64, wide: f64) -> str {
+    if text_width(s, cap) <= wide { return s.clone() }
+    let cs: Vec<std.text.Char> = []
+    for c in s.chars() { cs.push(c) }
+    let keep = cs.len()
+    while keep > 4 {
+        keep -= 1
+        let out: str = ""
+        for i in 0..(keep + 1) / 2 { std.text.push_char(mut out, cs[i]) }
+        out.push("…")
+        for i in cs.len() - keep / 2..cs.len() { std.text.push_char(mut out, cs[i]) }
+        if text_width(out, cap) <= wide { return out }
+    }
+    ""
+}
+
+/// Draws a text with its top left corner at (x, y).
+pub fn write_text(mut img: image.Image, x: f64, y: f64, s: str, cap: f64, color: u32, alpha: f64) {
+    let k = cap / 12.0
+    let pen = (cap * 0.13).max(1.15)
+    let left = x
+    for c in s.chars() {
+        let g = glyph(c)
+        let from: u64 = 2
+        for i in 2..=g.len() {
+            if i < g.len() && g.byte(i) != ' ' { continue }
+            let smooth = from < i && g.byte(from) == '~'
+            if smooth { from += 1 }
+            let line: Vec<(f64, f64)> = []
+            let at = from
+            while at + 1 < i { line.push((left + digit(g.byte(at)) * k, y + digit(g.byte(at + 1)) * k)); at += 2 }
+            from = i + 1
+            if smooth { line = curve(line) }
+            stroke(mut img, line, pen, color, alpha)
+        }
+        left += (digit(g.byte(0)) + 2.5) * k
+    }
+}
+/// A Catmull-Rom curve through the points.
+priv fn curve(p: [(f64, f64)]) -> Vec<(f64, f64)> {
+    let n = p.len()
+    if n < 3 { return [q for q in p] }
+    let closed = p[0].0 == p[n - 1].0 && p[0].1 == p[n - 1].1
+    let out: Vec<(f64, f64)> = [p[0]]
+    for i in 0..n - 1 {
+        let a = if i > 0 { p[i - 1] } else if closed { p[n - 2] } else { p[0] }
+        let d = if i + 2 < n { p[i + 2] } else if closed { p[1] } else { p[n - 1] }
+        let (b, c) = (p[i], p[i + 1])
+        for s in 1..=6 {
+            let t = s.to_f64() / 6.0
+            out.push((spline(a.0, b.0, c.0, d.0, t), spline(a.1, b.1, c.1, d.1, t)))
+        }
+    }
+    out
+}
+priv fn spline(a: f64, b: f64, c: f64, d: f64, t: f64) -> f64 {
+    0.5 * (2.0 * b + (c - a) * t + (2.0 * a - 5.0 * b + 4.0 * c - d) * t * t + (3.0 * b - a - 3.0 * c + d) * t * t * t)
+}
+
+/// A line of round ended segments. Each pixel is painted once, so joints do not show.
+pub fn stroke(mut img: image.Image, line: [(f64, f64)], pen: f64, color: u32, alpha: f64) {
+    if line.len() == 0 { return }
+    let (x0, y0, x1, y1) = (line[0].0, line[0].1, line[0].0, line[0].1)
+    for p in line { x0 = x0.min(p.0); y0 = y0.min(p.1); x1 = x1.max(p.0); y1 = y1.max(p.1) }
+    let r = pen / 2.0 + 0.5
+    let (w, h) = (img.w.to_f64(), img.h.to_f64())
+    for y in (y0 - r).clamp(0.0, h).to_u64()..(y1 + r + 1.0).clamp(0.0, h).to_u64() {
+        for x in (x0 - r).clamp(0.0, w).to_u64()..(x1 + r + 1.0).clamp(0.0, w).to_u64() {
+            let (px, py) = (x.to_f64() + 0.5, y.to_f64() + 0.5)
+            let best: f64 = 1.0e18
+            for i in 0..std.num.max(line.len() - 1, 1) {
+                let (a, b) = (line[i], line[std.num.min(i + 1, line.len() - 1)])
+                let (dx, dy) = (b.0 - a.0, b.1 - a.1)
+                let l = dx * dx + dy * dy
+                let t = if l > 0.0 { (((px - a.0) * dx + (py - a.1) * dy) / l).clamp(0.0, 1.0) } else { 0.0 }
+                let (ex, ey) = (a.0 + dx * t - px, a.1 + dy * t - py)
+                best = best.min(ex * ex + ey * ey)
+            }
+            let cover = r - best.sqrt()
+            if cover > 0.0 { dot(mut img, x, y, color, cover.min(1.0) * alpha) }
+        }
+    }
+}
+
+@inline
+pub fn dot(mut img: image.Image, x: u64, y: u64, color: u32, alpha: f64) {
+    let o = (y * img.w.to_u64() + x) * 4
+    let k = (alpha * 256.0).to_u32()
+    for c in 0..3 {
+        let to = (color >> (16 - c.to_u32() * 8)) & 255
+        img.pixels[o + c] = ((img.pixels[o + c].to_u32() * (256 - k) + to * k) >> 8).to_u8()
+    }
+}
+/// Fills a box, given by its corners.
+pub fn fill(mut img: image.Image, x0: u64, y0: u64, x1: u64, y1: u64, color: u32, alpha: f64) {
+    for y in y0..std.num.min(y1, img.h.to_u64()) { for x in x0..std.num.min(x1, img.w.to_u64()) { dot(mut img, x, y, color, alpha) } }
+}
+pub fn blank(w: u32, h: u32, color: u32) -> image.Image {
+    let img = image.Image { w, h, pixels: Vec.filled(w.to_u64() * h.to_u64() * 4, 255u8) }
+    let n = img.pixels.len() / 4
+    for i in 0..n { for c in 0u64..3 { img.pixels[i * 4 + c] = ((color >> (16 - c.to_u32() * 8)) & 255).to_u8() } }
+    img
+}
+/// Copies a picture onto another one. Clear parts show the ground.
+pub fn paste(mut img: image.Image, src: image.Image, x: u64, y: u64) {
+    let (w, h) = (img.w.to_u64(), img.h.to_u64())
+    for j in 0..src.h.to_u64() {
+        if y + j >= h { break }
+        for i in 0..src.w.to_u64() {
+            if x + i >= w { break }
+            let (s, o) = ((j * src.w.to_u64() + i) * 4, ((y + j) * w + x + i) * 4)
+            let a = src.pixels[s + 3].to_u32()
+            for c in 0..3 { img.pixels[o + c] = ((src.pixels[s + c].to_u32() * a + img.pixels[o + c].to_u32() * (255 - a)) / 255).to_u8() }
+        }
+    }
+}

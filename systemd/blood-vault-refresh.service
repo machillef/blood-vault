@@ -1,0 +1,20 @@
+[Unit]
+Description=Refresh the blood-vault asset index
+Documentation=https://github.com/machillef/blood-vault
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/blood-vault refresh
+# Stay out of the way of real work.
+Nice=15
+IOSchedulingClass=idle
+CPUWeight=20
+MemoryMax=1G
+TimeoutStartSec=15min
+# The indexed folders are only read; the vault is the only place it may write to.
+# Both folders must exist, so run a first scan by hand. Change them if you set BLOOD_VAULT_HOME.
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%h/.local/share/blood-vault %h/.cache/blood-vault
+NoNewPrivileges=yes
+PrivateNetwork=yes

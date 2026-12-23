@@ -1,0 +1,114 @@
+/// The MCP server: JSON-RPC 2.0, one message on each line of stdin and stdout.
+namespace vault
+
+const WELCOME: str = "blood-vault finds and shows the asset files of this machine: textures, 3D models, sounds, shaders, documents. search finds by words and filters, contact-sheet shows many results in one picture, preview shows one, inspect tells everything about one. Indexed folders are only ever read. If a new file is missing, call refresh."
+const VERSIONS: [str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
+/// Larger pictures go to the client as JPEG.
+const PNG_MOST: u64 = 1_500_000
+
+pub fn serve() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    let lines = std.io.StdinLineReader.new(std.io.Options { max_line_bytes: 16777216 })
+    try {
+        while lines.next_line_bytes()? is .Some(raw) {
+            if raw.len() == 0 { continue }
+            let v = std.json.Value.parse(std.text.from_utf8_lossy(raw)) ?? .Null
+            if respond(v) is .Some(a) { std.sys.Stdio.write_out("${a.encode()}\n")? }
+        }
+        0
+    } catch { _ => 1 }
+}
+
+priv fn envelope(id: std.json.Value, key: str, body: std.json.Value) -> Option<std.json.Value> {
+    let o = std.json.object()
+    o.push("jsonrpc", text("2.0"))
+    o.push("id", id)
+    o.push(key, body)
+    .Some(o.finish())
+}
+priv fn refusal(id: std.json.Value, code: i64, says: str) -> Option<std.json.Value> {
+    let o = std.json.object()
+    o.push("code", std.json.Value.from_i64(code))
+    o.push("message", text(says))
+    envelope(id, "error", o.finish())
+}
+
+/// The answer to one message. Notifications get none.
+pub fn respond(v: std.json.Value) -> Option<std.json.Value> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    if v.is_null() { return refusal(.Null, -32700, "this line is not JSON") }
+    let method = word(v, "method")
+    if !v.is_object() || method == "" { return refusal(.Null, -32600, "this is not a request") }
+    let id = at(v, "id")
+    if id.is_null() { return .None }
+    let params = at(v, "params")
+    match method {
+        "initialize" => {
+            let asked = word(params, "protocolVersion")
+            let info = std.json.object()
+            info.push("name", text("blood-vault"))
+            info.push("version", text(VERSION))
+            let can = std.json.object()
+            can.push("tools", std.json.object().finish())
+            let o = std.json.object()
+            o.push("protocolVersion", text(if has(VERSIONS, asked) { asked } else { VERSIONS[0] }))
+            o.push("capabilities", can.finish())
+            o.push("serverInfo", info.finish())
+            o.push("instructions", text(WELCOME))
+            envelope(id, "result", o.finish())
+        }
+        "ping" => envelope(id, "result", std.json.object().finish())
+        "tools/list" => {
+            let all: Vec<std.json.Value> = []
+            for t in tools() {
+                let hints = std.json.object()
+                hints.push("readOnlyHint", flag(t.reads))
+                hints.push("destructiveHint", flag(false))
+                hints.push("openWorldHint", flag(false))
+                let o = std.json.object()
+                o.push("name", text(t.name))
+                o.push("description", text(t.says))
+                o.push("inputSchema", schema(t))
+                o.push("annotations", hints.finish())
+                all.push(o.finish())
+            }
+            let o = std.json.object()
+            o.push("tools", list(all))
+            envelope(id, "result", o.finish())
+        }
+        "tools/call" => {
+            let args = at(params, "arguments")
+            envelope(id, "result", call(word(params, "name"), if args.is_null() { std.json.object().finish() } else { args }))
+        }
+        _ => refusal(id, -32601, "there is no method $method")
+    }
+}
+
+priv fn block(kind: str, key: str, body: str) -> std.json.ObjectBuilder {
+    let o = std.json.object()
+    o.push("type", text(kind))
+    o.push(key, text(body))
+    o
+}
+
+priv fn call(name: str, args: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    let o = std.json.object()
+    try {
+        let reply = run(name, args)?
+        let blocks: Vec<std.json.Value> = [block("text", "text", reply.data.encode()).finish()]
+        if reply.picture is .Some(path) {
+            let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail Fault { code: "no_picture", says: "$path cannot be read" } }
+            let mime = "image/png"
+            if bytes.len() > PNG_MOST {
+                let small = try { image.jpeg_encode(image.decode(bytes, image.Caps { max_pixels: image.MAX_RASTER_PIXELS })?, 88)? }
+                if small is .Ok(j) { if j.len() < bytes.len() { bytes = j.clone(); mime = "image/jpeg" } }
+            }
+            let b = block("image", "data", std.enc.base64_str(bytes, std.enc.Base64.Standard))
+            b.push("mimeType", text(mime))
+            blocks.push(b.finish())
+        }
+        o.push("content", list(blocks))
+    } catch { Fault { code, says, hint } => {
+        o.push("content", list([block("text", "text", trouble(code, says, hint).encode()).finish()]))
+        o.push("isError", flag(true))
+    } }
+    o.finish()
+}

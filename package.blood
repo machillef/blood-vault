@@ -1,0 +1,11 @@
+/// Indexes, inspects and previews asset files. One core behind a command line and an MCP server.
+Package {
+    name: "vault"
+    entry: "vault.main"
+    deps: [
+        Dep { name: "image", source: .Blood }
+        // allow_ffi: walk names one macOS call. Nothing foreign is linked on Linux.
+        Dep { name: "walk", source: .Blood, caps: [.Env, .Fs], allow_ffi: true }
+        Dep { name: "flac", source: .Blood }
+    ]
+}

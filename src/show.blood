@@ -1,0 +1,277 @@
+/// Pictures of assets: one for each kind of file, a cache for them, and contact sheets.
+namespace vault
+
+const PANEL: u32 = 0x23272e
+const PAGE: u32 = 0x15181c
+const INK: u32 = 0xe8eaed
+const DIM: u32 = 0x98a1ad
+/// One colour for each kind, in the order of KINDS.
+const TINTS: [u32; 11] = [0x62b6cb, 0xf2a65a, 0x8ac926, 0xe56b6f, 0xb79ced, 0x7aa2f7, 0xd9c5a0, 0x9fb3c8, 0xe0aaff, 0xc08552, 0x8a8f98]
+/// Raise this when pictures change, so that old ones are not shown.
+const EDITION: str = "1"
+
+/// "12,044 tris · 3 clips": what tells an asset from its neighbours.
+pub fn gist(a: Asset) -> str {
+    let f = a.facts
+    let out: Vec<str> = []
+    if f.width > 0 { out.push("${f.width}×${f.height}") }
+    if f.triangles > 0 { out.push("${grouped(f.triangles.to_u64())} ${if f.triangles == 1 { "tri" } else { "tris" }}") }
+    if f.clips.len() > 0 { out.push("${f.clips.len()} ${if f.clips.len() == 1 { "clip" } else { "clips" }}") }
+    if f.millis > 0 { out.push(clock(f.millis)) }
+    if f.rate > 0 && f.width == 0 { out.push("${tenths(f.rate.to_f64() / 1000.0)} kHz") }
+    if f.lines > 0 { out.push("${grouped(f.lines.to_u64())} ${if f.lines == 1 { "line" } else { "lines" }}") }
+    if out.len() < 2 { out.push(human(a.size)) }
+    std.text.join(out, " · ")
+}
+pub fn clock(ms: u32) -> str {
+    let s = ms / 1000
+    if s < 60 { "${tenths(ms.to_f64() / 1000.0)} s" } else { "${s / 60}:${if s % 60 < 10 { "0" } else { "" }}${s % 60}" }
+}
+
+/// A picture of one asset, `side` pixels on its longer side.
+priv fn draw(a: Asset, root: str, side: u32, turn: f64) -> image.Image needs { std.sys.Fs } fails { Broken } {
+    let ext = extension(a.path)
+    let kind = a.facts.kind
+    if kind is .Image && ext != "svg" {
+        if a.size > 1073741824 { fail Broken { says: "the file is too large to draw" } }
+        let raw = std.sys.Fs.read_regular_bounded(a.path, 1073741824) catch { _ => fail Broken { says: "the file cannot be read" } }
+        return framed(decode_picture(raw.view_of(), side.to_u64())?, side)?
+    }
+    if kind is .Model && (ext == "glb" || ext == "gltf" || ext == "obj") {
+        let fd = std.sys.Fs.open(a.path, .ReadNonBlock) catch { std.sys.IoError { .. } => fail Broken { says: "the file cannot be read" } }
+        let m = try load_mesh(fd, a, root, ext == "obj")
+        std.sys.Fs.close_quiet(move fd)
+        return draw_mesh(m?, side, turn)?
+    }
+    if kind is .Audio && (a.facts.format == "WAV" || a.facts.format == "FLAC") { return wave(a, side)? }
+    if a.facts.lines > 0 { return page(a, side)? }
+    card(a, side, "")
+}
+priv fn load_mesh(fd: std.os.Fd, a: Asset, root: str, obj: bool) -> Mesh needs { std.sys.Fs } fails { Broken } {
+    if obj {
+        let bytes = cut(fd, 0, std.sys.Fs.size(fd) ?? 0)?
+        let o = obj_read(bytes.view_of())?
+        o.dress(a.path, root, true)
+        return o.mesh.clone()
+    }
+    let c = Chunks.read(fd, std.sys.Fs.size(fd) ?? 0)?
+    let g = Gltf.open(c, a.path, root)?
+    g.mesh(fd, true)?
+}
+
+/// Scales a picture to fit. Clear parts get a checkerboard, and tiny pictures keep hard pixels.
+priv fn framed(move src: image.Image, side: u32) -> image.Image fails { Broken } {
+    let long = std.num.max(src.w, src.h)
+    let img = if long > side { resized(src, std.num.max(src.w * side / long, 1), std.num.max(src.h * side / long, 1), .Lanczos)? }
+        else if long * 2 <= side { let k = std.num.min(side / long, 16); resized(src, src.w * k, src.h * k, .Nearest)? }
+        else { src }
+    let out = image.Image { w: img.w, h: img.h, pixels: Vec.filled(img.pixels.len(), 255u8) }
+    for y in 0..img.h.to_u64() {
+        for x in 0..img.w.to_u64() {
+            let o = (y * img.w.to_u64() + x) * 4
+            let shade: u8 = if (x / 8 + y / 8) % 2 == 0 { 78 } else { 58 }
+            for c in 0..3 { out.pixels[o + c] = shade }
+        }
+    }
+    paste(mut out, img, 0, 0)
+    out
+}
+
+/// A plain panel with the format in large letters, for files that have no picture of their own.
+priv fn card(a: Asset, side: u32, note: str) -> image.Image {
+    let img = blank(side, side, PANEL)
+    let s = side.to_f64()
+    let tint = TINTS[a.facts.kind.id()]
+    let ext = std.text.upper(extension(a.path))
+    let name = if ext != "" && ext.len() < 9 { ext } else { std.text.upper(a.facts.kind.name()) }
+    let cap = (s * 0.15).min(s * 0.7 / (text_width(name, 1.0) + 0.1))
+    write_text(mut img, (s - text_width(name, cap)) / 2.0, s * 0.5 - cap * 0.75, name, cap, tint, 1.0)
+    let small = (s * 0.045).max(6.0)
+    let lines: Vec<str> = [""]
+    for w in (if note != "" { note } else { a.facts.kind.name() }).split(" ") {
+        let last = lines.len() - 1
+        let longer = if lines[last] == "" { w.clone() } else { "${lines[last]} $w" }
+        if lines[last] == "" || text_width(longer, small) <= s * 0.86 || last == 2 { lines[last] = longer } else { lines.push(w.clone()) }
+    }
+    for i in 0..lines.len() {
+        let line = fitted(lines[i], small, s * 0.88)
+        write_text(mut img, (s - text_width(line, small)) / 2.0, s * 0.5 + cap * 0.75 + i.to_f64() * small * 1.7, line, small, if note != "" { 0xe56b6f } else { DIM }, 1.0)
+    }
+    img
+}
+
+/// The first lines of a text.
+priv fn page(a: Asset, side: u32) -> image.Image needs { std.sys.Fs } fails { Broken } {
+    let fd = std.sys.Fs.open(a.path, .ReadNonBlock) catch { std.sys.IoError { .. } => fail Broken { says: "the file cannot be read" } }
+    let got = try cut(fd, 0, std.num.min(a.size, 8192))
+    std.sys.Fs.close_quiet(move fd)
+    let words = std.text.from_utf8_lossy(got?.view_of())
+    let img = blank(side, side, 0x1c2026)
+    let s = side.to_f64()
+    let cap = (s / 34.0).max(7.0)
+    // Below the number that a contact sheet puts in the corner.
+    let y = (cap * 1.8).max(s * 0.1)
+    fill(mut img, 0, 0, side.to_u64(), std.num.max(side.to_u64() / 64, 2), TINTS[a.facts.kind.id()], 1.0)
+    // In C and GLSL a # starts an instruction, not a remark.
+    let hashes = has(["py", "sh", "bash", "toml", "yaml", "yml", "gd", "rb", "conf", "cfg", "ini", "nix", "cmake"], extension(a.path))
+    for raw in std.text.lines(words) {
+        if y + cap * 1.4 > s { break }
+        let line = raw.replace("\t", "    ")
+        let shown = ""
+        for c in line.chars() { if text_width("$shown…", cap) > s - cap * 3.4 { shown.push("…"); break }; std.text.push_char(mut shown, c) }
+        let quiet = line.trim().starts_with("//") || (hashes && line.trim().starts_with("#"))
+        write_text(mut img, cap * 1.2, y, shown, cap, if quiet { DIM } else { 0xc9d1d9 }, 0.95)
+        y += cap * 1.9
+    }
+    img
+}
+
+/// The loudness of a sound over time.
+priv fn wave(a: Asset, side: u32) -> image.Image needs { std.sys.Fs } fails { Broken } {
+    let most: u64 = 134217728
+    let pcm: Vec<u8> = []
+    let (frame, bits, channels, float) = (0u64, 0u64, 0u64, false)
+    if a.facts.format == "WAV" {
+        let fd = std.sys.Fs.open(a.path, .ReadNonBlock) catch { std.sys.IoError { .. } => fail Broken { says: "the file cannot be read" } }
+        let part = try { let w = wav_parts(fd, a.size)?; let bytes = cut(fd, w.at, std.num.min(w.len, most))?.into_vec(); (w, bytes) }
+        std.sys.Fs.close_quiet(move fd)
+        let (w, bytes) = part?
+        pcm = bytes
+        frame = w.frame; bits = w.bits; channels = w.channels; float = w.float
+    } else {
+        let raw = std.sys.Fs.read_regular_bounded(a.path, most) catch { _ => fail Broken { says: "the file cannot be read" } }
+        let sound = flac.decode(raw.view_of(), most * 2) catch { _ => fail Broken { says: "the sound is damaged" } }
+        bits = sound.format.bits_per_sample.to_u64()
+        channels = sound.format.channels.to_u64()
+        frame = flac.Format.frame_bytes(sound.format) catch { _ => fail Broken { says: "the sound is damaged" } }
+        pcm = sound.pcm_le.clone()
+    }
+    if channels == 0 || frame < channels { fail Broken { says: "the sound has no channels" } }
+    let bytes = frame / channels
+    let frames = pcm.len() / frame
+    let img = blank(side, side / 2, 0x1c2026)
+    let n = side.to_u64()
+    let mid = (n / 4).to_f64()
+    fill(mut img, 0, n / 4, n, n / 4 + 1, 0x3a414b, 1.0)
+    for x in 0..n {
+        let (from, to) = (x * frames / n, std.num.max((x + 1) * frames / n, x * frames / n + 1))
+        let (low, high, sum, seen) = (0.0f64, 0.0f64, 0.0f64, 0.0f64)
+        // A long sound has far more samples than a column can show.
+        let step = std.num.max((to - from) / 2048, 1)
+        let i = from
+        while i < std.num.min(to, frames) {
+            let o = i * frame
+            let v = match bytes {
+                1 => (pcm[o].to_f64() - 128.0) / 128.0
+                2 => (pcm[o].to_u16() | (pcm[o + 1].to_u16() << 8)).to_i16().to_f64() / 32768.0
+                3 => ((pcm[o].to_u32() << 8) | (pcm[o + 1].to_u32() << 16) | (pcm[o + 2].to_u32() << 24)).to_i32().to_f64() / 2147483648.0
+                4 => { let u = std.bytes.load_u32_le(pcm, o); if float { std.f32.from_bits(u).to_f64() } else { u.to_i32().to_f64() / 2147483648.0 } }
+                _ => 0.0
+            }
+            low = low.min(v); high = high.max(v); sum += v * v; seen += 1.0
+            i += step
+        }
+        let half = mid * 0.9
+        let (y0, y1) = ((mid - high.min(1.0) * half).max(0.0), mid + (0.0 - low).min(1.0) * half + 1.0)
+        fill(mut img, x, y0.to_u64(), x + 1, y1.to_u64(), 0x4f7d12, 1.0)
+        let loud = (sum / seen.max(1.0)).sqrt().min(1.0) * half
+        fill(mut img, x, (mid - loud).to_u64(), x + 1, (mid + loud + 1.0).to_u64(), TINTS[2], 1.0)
+    }
+    img
+}
+
+/// The cached picture of an asset, drawn if it is not there yet. `trouble` says why it is only a card.
+pub struct Shown { pub path: str, pub bytes: Vec<u8>, pub trouble: str }
+
+pub fn picture(p: Place, a: Asset, root: str, side: u32, turn: f64) -> Shown needs { std.sys.Fs } fails { Fault } {
+    let key = std.hash.blake3("$EDITION|${a.path}|${a.size}|${a.mtime}|$side|$turn")
+    let name: str = ""
+    for k in 0..12 { name.push(hex(key[k])) }
+    // A note beside a card keeps the reason for it, so that a cached card still tells it.
+    let path = "${p.pictures()}/$name.png"
+    let sorry = "${p.pictures()}/$name.txt"
+    let had = (try std.sys.Fs.read(path)).ok()
+    if had is .Some(bytes) { if bytes.len() > 0 { return Shown { path, bytes: bytes.clone(), trouble: if std.sys.Fs.exists(sorry) ?? false { std.sys.Fs.read_text(sorry) ?? "" } else { "" } } } }
+    private_dir(p.cache)?
+    private_dir(p.pictures())?
+    let trouble: str = ""
+    let img = draw(a, root, side, turn) catch { Broken { says } => { trouble = says.clone(); card(a, side, says) } }
+    let bytes = png(img)?
+    if trouble != "" { write_private(sorry, trouble)? }
+    write_private(path, bytes)?
+    Shown { path, bytes, trouble }
+}
+
+pub struct Sheet { pub title: str, pub note: str, pub columns: u64, pub cell: u32, pub first: u64 }
+
+/// Draws assets on one sheet, each with its number, name and gist. Also says which could not be drawn.
+pub fn contact_sheet(p: Place, assets: [Asset], roots: [str], s: Sheet) -> (image.Image, Vec<str>) needs { std.sys.Fs, std.tasks.Tasks } fails { Fault } {
+    let n = assets.len()
+    let cell = s.cell.to_u64()
+    let columns = std.num.min(n, if s.columns > 0 { s.columns } else { std.num.clamp((n.to_f64() * 1.5).sqrt().ceil().to_u64(), 1, std.num.max(1760 / cell, 1)) })
+    let rows = (n + columns - 1) / columns
+    let (gap, head, foot) = (14u64, 52u64, 42u64)
+    let w = gap + columns * (cell + gap)
+    let h = head + rows * (cell + foot + gap) + 4
+    if w * h > 60_000_000 { fail Fault { code: "too_large", says: "the sheet would be $w x $h pixels", hint: "Use a smaller cell or limit." } }
+    // A few at a time: a large texture needs a lot of memory while it is decoded.
+    let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let parts = std.tasks.run_workers(std.num.min(std.tasks.Tasks.width(), 6)) { _ =>
+        let mine: Vec<(u64, Option<image.Image>, str)> = []
+        loop {
+            let i = next.fetch_add(1, .Relaxed)
+            if i >= n { break }
+            let a = assets[i]
+            let got = (try picture(p, a, roots[a.root.to_u64()], s.cell, 0.0)).ok()
+            if got is .Some(g) { mine.push((i, (try image.decode(g.bytes, image.Caps.default())).ok(), g.trouble.clone())) } else { mine.push((i, .None, "the picture cannot be saved")) }
+        }
+        mine
+    }
+    let img = blank(w.to_u32(), h.to_u32(), PAGE)
+    let note_width = text_width(s.note, 10.0)
+    write_text(mut img, gap.to_f64() + 1.0, 19.0, fitted(s.title, 15.0, w.to_f64() - note_width - 60.0), 15.0, INK, 1.0)
+    write_text(mut img, w.to_f64() - gap.to_f64() - note_width, 23.0, s.note, 10.0, DIM, 1.0)
+    let troubles: Vec<str> = Vec.filled(n, "")
+    for part in parts {
+        for one in part {
+            let i = one.0
+            let a = assets[i]
+            let (x, y) = (gap + i % columns * (cell + gap), head + i / columns * (cell + foot + gap))
+            fill(mut img, x, y, x + cell, y + cell + foot, PANEL, 1.0)
+            if one.1 is .Some(pic) {
+                if pic.w == pic.h && !(a.facts.kind is .Image) || pic.w.to_u64() == cell && pic.h.to_u64() == cell { paste(mut img, pic, x, y) }
+                else {
+                    fill(mut img, x, y, x + cell, y + cell, 0x1c2026, 1.0)
+                    paste(mut img, pic, x + (cell - std.num.min(pic.w.to_u64(), cell)) / 2, y + (cell - std.num.min(pic.h.to_u64(), cell)) / 2)
+                }
+            }
+            troubles[i] = one.2.clone()
+            let number = "${s.first + i + 1}"
+            fill(mut img, x, y, x + text_width(number, 9.0).to_u64() + 12, y + 17, PAGE, 0.78)
+            write_text(mut img, x.to_f64() + 6.0, y.to_f64() + 4.0, number, 9.0, INK, 1.0)
+            let room = cell.to_f64() - 16.0
+            write_text(mut img, x.to_f64() + 8.0, (y + cell).to_f64() + 8.0, fitted(leaf(a.path), 9.5, room), 9.5, INK, 1.0)
+            write_text(mut img, x.to_f64() + 8.0, (y + cell).to_f64() + 26.0, fitted(gist(a), 8.5, room), 8.5, TINTS[a.facts.kind.id()], 0.9)
+        }
+    }
+    (img, troubles)
+}
+
+/// Keeps the picture folder below `most` bytes by dropping the oldest pictures.
+pub fn prune(p: Place, most: u64) needs { std.sys.Fs } {
+    let all: Vec<(i64, u64, str)> = []
+    let sum: u64 = 0
+    for e in std.sys.Fs.list(p.pictures()) ?? [] {
+        let path = "${p.pictures()}/${e.name}"
+        let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => continue }
+        all.push((st.modified.ns, st.len, path))
+        sum += st.len
+    }
+    if sum <= most { return }
+    all.sort()
+    for f in all {
+        if sum <= most * 3 / 4 { break }
+        let _ = try std.sys.Fs.remove(f.2)
+        sum -= f.1
+    }
+}

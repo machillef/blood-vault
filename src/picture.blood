@@ -1,0 +1,114 @@
+/// Decoding pictures, with the TGA reader that pkg/image lacks.
+namespace vault
+
+priv fn broken(e: image.Error) -> Broken {
+    Broken { says: match e {
+        .Malformed => "the picture is damaged",
+        .Unsupported => "this picture format cannot be drawn",
+        .PixelLimit { w, h } => "$w x $h pixels are too many to draw",
+    } }
+}
+
+/// The pixels of a file. A JPEG much larger than `want` is decoded at a smaller size.
+pub fn decode_picture(b: [u8], want: u64) -> image.Image fails { Broken } {
+    let caps = image.Caps { max_pixels: image.MAX_RASTER_PIXELS }
+    try {
+        if image.probe(b, caps) is .Some(h) {
+            if h.format is .Jpeg {
+                let scale: u32 = 8
+                while scale > 1 && std.num.min(h.w, h.h).to_u64() * (scale / 2).to_u64() / 8 >= want { scale /= 2 }
+                return image.jpeg_decode_with(b, caps, image.JpegOptions { scale })?
+            }
+            return image.decode(b, caps)?
+        }
+        if tga_size(b) is .Some(_) { return tga_decode(b)? }
+        image.decode(b, caps)?
+    } catch { image.Error.Malformed => fail broken(.Malformed), image.Error.Unsupported => fail broken(.Unsupported), image.Error.PixelLimit { w, h } => fail broken(.PixelLimit { w, h }) }
+}
+
+/// The same picture, at most `side` pixels on its longer side.
+pub fn shrink(move img: image.Image, side: u32) -> image.Image fails { Broken } {
+    let long = std.num.max(img.w, img.h)
+    if long <= side { return img }
+    resized(img, std.num.max(img.w * side / long, 1), std.num.max(img.h * side / long, 1), .Box)?
+}
+pub fn resized(img: image.Image, w: u32, h: u32, how: image.Filter) -> image.Image fails { Broken } {
+    image.resample(img, w, h, how) catch { image.Error.Malformed => fail broken(.Malformed), image.Error.Unsupported => fail broken(.Unsupported), image.Error.PixelLimit { w, h } => fail broken(.PixelLimit { w, h }) }
+}
+pub fn png(img: image.Image) -> Vec<u8> fails { Fault } {
+    image.png_encode(img) catch { _ => fail Fault { code: "no_picture", says: "the picture cannot be encoded" } }
+}
+
+/// Width, height, bits and channels from a TGA header. The format has no signature, so all fields must fit.
+pub fn tga_size(b: [u8]) -> Option<(u32, u32, u8, u8)> {
+    if b.len() < 18 { return .None }
+    let (map, kind, bits) = (b[1], b[2], b[16])
+    let (w, h) = (b[12].to_u32() | (b[13].to_u32() << 8), b[14].to_u32() | (b[15].to_u32() << 8))
+    if map > 1 || w == 0 || h == 0 { return .None }
+    match kind {
+        1 | 9 => if map == 1 && bits == 8 { .Some((w, h, 8, if b[7] == 32 { 4 } else { 3 })) } else { .None },
+        2 | 10 => if bits == 15 || bits == 16 { .Some((w, h, 5, 3)) } else if bits == 24 || bits == 32 { .Some((w, h, 8, bits / 8)) } else { .None },
+        3 | 11 => if bits == 8 { .Some((w, h, 8, 1)) } else { .None },
+        _ => .None,
+    }
+}
+priv fn tga_pixel(b: [u8], i: u64, bytes: u64) -> [u8; 4] {
+    match bytes {
+        1 => [b[i], b[i], b[i], 255],
+        2 => {
+            let v = b[i].to_u32() | (b[i + 1].to_u32() << 8)
+            let five = [(v >> 10) & 31, (v >> 5) & 31, v & 31]
+            [(five[0] * 255 / 31).to_u8(), (five[1] * 255 / 31).to_u8(), (five[2] * 255 / 31).to_u8(), 255]
+        },
+        3 => [b[i + 2], b[i + 1], b[i], 255],
+        _ => [b[i + 2], b[i + 1], b[i], b[i + 3]],
+    }
+}
+pub fn tga_decode(b: [u8]) -> image.Image fails { image.Error } {
+    let .Some(size) = tga_size(b) else { fail .Unsupported }
+    let (w, h) = (size.0.to_u64(), size.1.to_u64())
+    if w * h > image.MAX_RASTER_PIXELS { fail .PixelLimit { w: size.0, h: size.1 } }
+    let kind = b[2]
+    let colors = if b[1] == 1 { b[5].to_u64() | (b[6].to_u64() << 8) } else { 0 }
+    let entry = (b[7].to_u64() + 7) / 8
+    let map = 18 + b[0].to_u64()
+    let i = map + colors * entry
+    let wide = (b[16].to_u64() + 7) / 8
+    // A run holds at most 128 pixels, so a tiny file cannot ask for a huge picture.
+    if i + w * h / 128 > b.len() { fail .Malformed }
+    let indexed = kind == 1 || kind == 9
+    let px: Vec<u8> = Vec.filled(w * h * 4, 0u8)
+    let (n, run, repeat) = (0u64, 0u64, false)
+    let color: [u8; 4] = [0; 4]
+    while n < w * h {
+        if kind > 8 && run == 0 {
+            if i >= b.len() { fail .Malformed }
+            repeat = b[i] > 127
+            run = (b[i] & 127).to_u64() + 1
+            i += 1
+            if repeat {
+                if i + wide > b.len() { fail .Malformed }
+                color = tga_color(b, i, wide, indexed, map, entry, colors)?
+                i += wide
+            }
+        }
+        if !repeat {
+            if i + wide > b.len() { fail .Malformed }
+            color = tga_color(b, i, wide, indexed, map, entry, colors)?
+            i += wide
+        }
+        if kind > 8 { run -= 1 }
+        // Rows start at the bottom unless bit 5 says otherwise.
+        let y = if b[17] & 32 != 0 { n / w } else { h - 1 - n / w }
+        let to = (y * w + n % w) * 4
+        for k in 0..4 { px[to + k] = color[k] }
+        n += 1
+    }
+    image.Image { w: size.0, h: size.1, pixels: px }
+}
+priv fn tga_color(b: [u8], i: u64, wide: u64, indexed: bool, map: u64, entry: u64, colors: u64) -> [u8; 4] fails { image.Error } {
+    if !indexed { return tga_pixel(b, i, wide) }
+    let id = b[i].to_u64()
+    if id >= colors || entry < 2 || map + (id + 1) * entry > b.len() { fail .Malformed }
+    tga_pixel(b, map + id * entry, entry)
+}
