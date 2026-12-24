@@ -415,17 +415,21 @@ def very_long_pictures(b):
     for w, h in ((3_000_000, 1), (1, 3_000_000), (5_000_000, 1), (40_000_000, 1)): (pit / f"{w}x{h}.png").write_bytes(grey_png(w, h))
     # As a texture it goes through the shrinking that models use.
     (pit / "a.bin").write_bytes(triangle((0, 0, 0), (1, 0, 0), (0, 1, 0)))
-    (pit / "m.gltf").write_text(json.dumps(gltf(images=[{"uri": "5000000x1.png"}], textures=[{"source": 0}], materials=[{"pbrMetallicRoughness": {"baseColorTexture": {"index": 0}}}],
-                                               meshes=[{"primitives": [{"attributes": {"POSITION": 0}, "material": 0}]}])))
-    (pit / "o.mtl").write_text("newmtl a\nmap_Kd 5000000x1.png\n")
-    (pit / "o.obj").write_text("mtllib o.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nusemtl a\nf 1 2 3\n")
+    for name, art in (("long", "5000000x1.png"), ("bare", "none.png")):
+        (pit / f"{name}.gltf").write_text(json.dumps(gltf(images=[{"uri": art}], textures=[{"source": 0}], materials=[{"pbrMetallicRoughness": {"baseColorTexture": {"index": 0}}}],
+                                                          meshes=[{"primitives": [{"attributes": {"POSITION": 0}, "material": 0}]}])))
+        (pit / f"{name}.mtl").write_text(f"newmtl a\nmap_Kd {art}\n")
+        (pit / f"{name}.obj").write_text(f"mtllib {name}.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nusemtl a\nf 1/1 2/1 3/1\n")
     b.ask("scan", pit)
     for name, size, want in (("3000000x1", 2048, (2048, 1)), ("3000000x1", 64, (64, 1)), ("1x3000000", 2048, (1, 2048)), ("5000000x1", 2048, (2048, 1))):
         got = b.ask("preview", pit / f"{name}.png", "--size", size)
         assert "not_drawn" not in got and png_size(open(got["picture"], "rb").read()) == want, (name, size, got)
     # Too many pixels for the library: a card with the true size.
     assert "40000000 x 1 pixels" in b.ask("preview", pit / "40000000x1.png", "--size", 2048)["not_drawn"]
-    for n in ("m.gltf", "o.obj"): assert "not_drawn" not in b.ask("preview", pit / n, "--size", 64), n
+    # A texture that cannot be read is left out without a word, so the black one has to show.
+    for ext in ("gltf", "obj"):
+        (long, trouble, _), (bare, _, _) = shown(b, pit / f"long.{ext}"), shown(b, pit / f"bare.{ext}")
+        assert not trouble and long != bare, ext
     assert b.ask("contact-sheet", "--kind", "image", "--cell", 512)["shown"] == 4
 
 
