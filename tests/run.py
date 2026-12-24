@@ -7,7 +7,7 @@
 
 Every test has its own copy of the files and its own vault, so all of them run at the same time.
 """
-import base64, concurrent.futures, fcntl, hashlib, json, os, random, resource, shutil, stat, struct, subprocess, sys, tempfile, time, traceback
+import base64, concurrent.futures, fcntl, hashlib, json, os, random, resource, shutil, stat, struct, subprocess, sys, tempfile, time, traceback, zlib
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
@@ -257,6 +257,49 @@ def filters(b):
     assert "docs/readme.md" not in b.names("--within", "1h")
 
 
+# Two bytes for the last letter, a letter alone, no number, no unit, and what floats call numbers.
+BAD_TIMES = ["7д", "д", "7日", "d", "7", "-1d", "7dd", "nand", "infd"]
+
+
+@test
+def a_bad_time_is_refused(b):
+    b.ask("scan", b.art)
+    for x in BAD_TIMES: assert f'"within" cannot be "{x}"' in b.fails("search", "--within", x), x
+
+
+@test
+def the_server_goes_on_after_a_bad_time(b):
+    b.ask("scan", b.art)
+    # One server gets them all, with a good request after each.
+    got = b.mcp([c for x in BAD_TIMES for c in (("search", {"within": x}), ("search", {"query": "robot", "within": "7d"}))])
+    for x, refused, good in zip(BAD_TIMES, got[::2], got[1::2]):
+        assert refused["isError"] and json.loads(refused["content"][0]["text"])["error"]["code"] == "bad_argument", (x, refused)
+        assert not good.get("isError") and json.loads(good["content"][0]["text"])["total"] == 1, (x, good)
+    assert b.mcp([("contact-sheet", {"within": "7д"})])[0]["isError"]
+
+
+@test
+def typing_mistakes_in_names_with_separators(b):
+    pit = b.dir / "pit"
+    for n in ("props/rusty_helmet.png", "props/rusty_bucket.png", "helmet_stand.png", "rusty/chain.png", "tile-v2.final.png", "tile-v3.final.png", "oldlamp.png"):
+        (pit / n).parent.mkdir(parents=True, exist_ok=True)
+        (pit / n).write_bytes(b"x")
+    b.ask("scan", pit)
+
+    def found(q):
+        r = b.ask("search", q)
+        return [os.path.relpath(a["path"], pit) for a in r["assets"]], "note" in r
+
+    helmet = ["props/rusty_helmet.png"]
+    for q in ("rusty_helmt", "rusty-helmt", "rusty.helmt", "Rutsy_Helmet", "rusty_helmt.png", "_rusty__helmt_", "props rusty_helmt"): assert found(q) == (helmet, True), (q, found(q))
+    # A part of two letters has to be right, and the parts keep their order.
+    assert found("tiel-v2") == (["tile-v2.final.png"], True), found("tiel-v2")
+    for q in ("helmt_rusty", "rusty_sword", "rusty_chian_x", "___", "a_" * 60 + "b"): assert found(q) == ([], False), (q, found(q))
+    # Exact matches and a separator too many work as before.
+    assert found("rusty_helmet") == (helmet, False)
+    assert found("old_lamp") == (["oldlamp.png"], True)
+
+
 @test
 def tags_live_in_the_vault(b):
     b.ask("scan", b.art)
@@ -356,6 +399,38 @@ def pictures(b):
     s = b.ask("contact-sheet", "--kind", "model,image", "--limit", 12, "--columns", 4, "--cell", 100, "--out", out)
     assert s["shown"] == 12 and png_size(out.read_bytes()) == (s["width"], s["height"])
     assert [a["number"] for a in b.ask("contact-sheet", "--offset", 12, "--limit", 3, "--cell", 64)["assets"]] == [13, 14, 15]
+
+
+def grey_png(w, h):
+    """The first half black, the second white, along the longer side."""
+    chunk = lambda kind, body: struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
+    rows = b"\0" + bytes(w // 2) + b"\xff" * (w - w // 2) if h == 1 else b"\0\0" * (h // 2) + b"\0\xff" * (h - h // 2)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 0, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(rows, 1)) + chunk(b"IEND", b"")
+
+
+@test
+def very_long_pictures(b):
+    pit = b.dir / "pit"
+    pit.mkdir()
+    for w, h in ((3_000_000, 1), (1, 3_000_000), (5_000_000, 1), (40_000_000, 1)): (pit / f"{w}x{h}.png").write_bytes(grey_png(w, h))
+    # As a texture it goes through the shrinking that models use.
+    (pit / "a.bin").write_bytes(triangle((0, 0, 0), (1, 0, 0), (0, 1, 0)))
+    for name, art in (("long", "5000000x1.png"), ("bare", "none.png")):
+        (pit / f"{name}.gltf").write_text(json.dumps(gltf(images=[{"uri": art}], textures=[{"source": 0}], materials=[{"pbrMetallicRoughness": {"baseColorTexture": {"index": 0}}}],
+                                                          meshes=[{"primitives": [{"attributes": {"POSITION": 0}, "material": 0}]}])))
+        (pit / f"{name}.mtl").write_text(f"newmtl a\nmap_Kd {art}\n")
+        (pit / f"{name}.obj").write_text(f"mtllib {name}.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nusemtl a\nf 1/1 2/1 3/1\n")
+    b.ask("scan", pit)
+    for name, size, want in (("3000000x1", 2048, (2048, 1)), ("3000000x1", 64, (64, 1)), ("1x3000000", 2048, (1, 2048)), ("5000000x1", 2048, (2048, 1))):
+        got = b.ask("preview", pit / f"{name}.png", "--size", size)
+        assert "not_drawn" not in got and png_size(open(got["picture"], "rb").read()) == want, (name, size, got)
+    # Too many pixels for the library: a card with the true size.
+    assert "40000000 x 1 pixels" in b.ask("preview", pit / "40000000x1.png", "--size", 2048)["not_drawn"]
+    # A texture that cannot be read is left out without a word, so the black one has to show.
+    for ext in ("gltf", "obj"):
+        (long, trouble, _), (bare, _, _) = shown(b, pit / f"long.{ext}"), shown(b, pit / f"bare.{ext}")
+        assert not trouble and long != bare, ext
+    assert b.ask("contact-sheet", "--kind", "image", "--cell", 512)["shown"] == 4
 
 
 @test

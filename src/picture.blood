@@ -27,10 +27,41 @@ pub fn decode_picture(b: [u8], want: u64) -> image.Image fails { Broken } {
 }
 
 /// The same picture, at most `side` pixels on its longer side.
-pub fn shrink(move img: image.Image, side: u32) -> image.Image fails { Broken } {
-    let long = std.num.max(img.w, img.h)
-    if long <= side { return img }
-    resized(img, std.num.max(img.w * side / long, 1), std.num.max(img.h * side / long, 1), .Box)?
+pub fn shrink(move img: image.Image, side: u32, how: image.Filter) -> image.Image fails { Broken } {
+    let long = std.num.max(img.w, img.h).to_u64()
+    if long <= side.to_u64() { return img }
+    let w = std.num.max(img.w.to_u64() * side.to_u64() / long, 1).to_u32()
+    let h = std.num.max(img.h.to_u64() * side.to_u64() / long, 1).to_u32()
+    // pkg/image refuses to resample much longer sides, however few pixels there are.
+    let most: u64 = 2097152
+    if long > most && img.w.to_u64() * img.h.to_u64() <= image.DEFAULT_MAX_PIXELS { return resized(averaged(img, (long + most - 1) / most), w, h, how)? }
+    resized(img, w, h, how)?
+}
+/// Each `k` pixels along the longer side as one.
+priv fn averaged(img: image.Image, k: u64) -> image.Image {
+    let (w, h) = (img.w.to_u64(), img.h.to_u64())
+    let (kx, ky) = if w >= h { (k, 1u64) } else { (1u64, k) }
+    let (nw, nh) = ((w + kx - 1) / kx, (h + ky - 1) / ky)
+    let px: Vec<u8> = Vec.filled(nw * nh * 4, 0u8)
+    for y in 0..nh {
+        for x in 0..nw {
+            let sum: [u64; 4] = [0; 4]
+            let seen: u64 = 0
+            for j in y * ky..std.num.min((y + 1) * ky, h) {
+                for i in x * kx..std.num.min((x + 1) * kx, w) {
+                    let o = (j * w + i) * 4
+                    let a = img.pixels[o + 3].to_u64()
+                    for c in 0..3 { sum[c] += img.pixels[o + c].to_u64() * a }
+                    sum[3] += a
+                    seen += 1
+                }
+            }
+            let to = (y * nw + x) * 4
+            if sum[3] > 0 { for c in 0..3 { px[to + c] = ((sum[c] + sum[3] / 2) / sum[3]).to_u8() } }
+            px[to + 3] = ((sum[3] + seen / 2) / seen).to_u8()
+        }
+    }
+    image.Image { w: nw.to_u32(), h: nh.to_u32(), pixels: px }
 }
 pub fn resized(img: image.Image, w: u32, h: u32, how: image.Filter) -> image.Image fails { Broken } {
     image.resample(img, w, h, how) catch { image.Error.Malformed => fail broken(.Malformed), image.Error.Unsupported => fail broken(.Unsupported), image.Error.PixelLimit { w, h } => fail broken(.PixelLimit { w, h }) }

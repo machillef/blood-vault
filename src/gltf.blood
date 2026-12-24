@@ -336,7 +336,7 @@ priv fn Gltf.picture(g: Gltf, fd: std.os.Fd, texture: u64, mut l: Load, mut out:
         bytes = g.view(fd, v, 0, need(nth(all(g.doc.root(), "bufferViews")?, v)?, "byteLength")?, mut l)?
     } else { bytes = fetch(g, txt(i, "uri"), mut l)? }
     // A texture has more detail than a small picture shows. Averaging it first avoids noise.
-    l.keep(mut out, "$source", shrink(decode_picture(bytes.view_of(), 1024)?, 1024)?)?
+    l.keep(mut out, "$source", shrink(decode_picture(bytes.view_of(), 1024)?, 1024, .Box)?)?
 }
 
 priv fn Gltf.material(g: Gltf, fd: std.os.Fd, id: u64, mut l: Load, mut mesh: Mesh) -> Material needs { std.sys.Fs } fails { Broken } {
