@@ -76,6 +76,21 @@ test "OBJ faces of every form" {
     assert bad is .None
 }
 
+test "a very long picture keeps its colours when it shrinks" {
+    for tall in [false, true] {
+        let n: u32 = 5_000_000
+        let img = image.Image { w: if tall { 1 } else { n }, h: if tall { n } else { 1 }, pixels: Vec.filled(n.to_u64() * 4, 255u8) }
+        // The first half is red, the second white.
+        for i in 0..n.to_u64() / 2 { img.pixels[i * 4 + 1] = 0; img.pixels[i * 4 + 2] = 0 }
+        for how in [image.Filter.Box, image.Filter.Lanczos] {
+            let a = shrink(img.clone(), 2048, how) catch { _ => { assert false; return } }
+            assert a.w == (if tall { 1u32 } else { 2048u32 }) && a.h == (if tall { 2048u32 } else { 1u32 })
+            for i in [0u64, 1000] { assert a.pixels[i * 4] == 255 && a.pixels[i * 4 + 1] == 0 && a.pixels[i * 4 + 3] == 255 }
+            for i in [1048u64, 2047] { for c in 0..4 { assert a.pixels[i * 4 + c] == 255 } }
+        }
+    }
+}
+
 test "a TGA survives both codings" {
     // 2 x 2, 32 bits, top down: red, green, blue, half clear white.
     let head: Vec<u8> = [0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 2, 0, 32, 40]

@@ -122,9 +122,10 @@ priv fn limits(v: std.json.Value) -> Query needs { std.sys.Clock, std.sys.Fs } f
     }
     let within = word(v, "within")
     if within != "" {
-        let n = std.num.parse_f64(within[..within.len() - 1]) catch { std.Malformed { .. } => -1.0 }
-        let unit: f64 = match within[within.len() - 1..].clone() { "m" => 60.0, "h" => 3600.0, "d" => 86400.0, "w" => 604800.0, _ => -1.0 }
-        if n < 0.0 || unit < 0.0 { fail Fault { code: "bad_argument", says: "\"within\" cannot be \"$within\"", hint: "Use a number and m, h, d or w, such as 7d." } }
+        let unit: f64 = match within.byte(within.len() - 1) { 'm' => 60.0, 'h' => 3600.0, 'd' => 86400.0, 'w' => 604800.0, _ => 0.0 }
+        // Only after a known unit, as cutting inside a longer letter stops the program.
+        let n = if unit == 0.0 { -1.0 } else { std.num.parse_f64(within[..within.len() - 1]) catch { std.Malformed { .. } => -1.0 } }
+        if !(n >= 0.0 && std.f64.is_finite(n)) { fail Fault { code: "bad_argument", says: "\"within\" cannot be \"$within\"", hint: "Use a number and m, h, d or w, such as 7d." } }
         q.least[5] = (std.sys.Clock.wall().ns / 1_000_000 - (n * unit * 1000.0).to_i64()).to_u64()
     }
     q.twins = yes(v, "duplicates")

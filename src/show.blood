@@ -8,7 +8,7 @@ const DIM: u32 = 0x98a1ad
 /// One colour for each kind, in the order of KINDS.
 const TINTS: [u32; 11] = [0x62b6cb, 0xf2a65a, 0x8ac926, 0xe56b6f, 0xb79ced, 0x7aa2f7, 0xd9c5a0, 0x9fb3c8, 0xe0aaff, 0xc08552, 0x8a8f98]
 /// Raise this when pictures change, so that old ones are not shown.
-const EDITION: str = "2"
+const EDITION: str = "3"
 
 /// "12,044 tris · 3 clips": what tells an asset from its neighbours.
 pub fn gist(a: Asset) -> str {
@@ -63,7 +63,7 @@ priv fn load_mesh(fd: std.os.Fd, a: Asset, root: str, obj: bool, mut l: Load) ->
 /// Scales a picture to fit. Clear parts get a checkerboard, and tiny pictures keep hard pixels.
 priv fn framed(move src: image.Image, side: u32) -> image.Image fails { Broken } {
     let long = std.num.max(src.w, src.h)
-    let img = if long > side { resized(src, std.num.max(src.w * side / long, 1), std.num.max(src.h * side / long, 1), .Lanczos)? }
+    let img = if long > side { shrink(move src, side, .Lanczos)? }
         else if long * 2 <= side { let k = std.num.min(side / long, 16); resized(src, src.w * k, src.h * k, .Nearest)? }
         else { src }
     let out = image.Image { w: img.w, h: img.h, pixels: Vec.filled(img.pixels.len(), 255u8) }

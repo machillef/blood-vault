@@ -148,7 +148,7 @@ pub fn Obj.dress(mut o: Obj, path: str, root: str, art: bool, mut l: Load) -> u6
                 if !art || now == 0 { continue }
                 let place = l.arts.lookup(file)
                 if place is .None { if beside(path, file, root, 268435456, mut l) is .Some(raw) {
-                    let got: Option<u64> = try { l.keep(mut o.mesh, file, shrink(decode_picture(raw.view_of(), 1024)?, 1024)?)? }
+                    let got: Option<u64> = try { l.keep(mut o.mesh, file, shrink(decode_picture(raw.view_of(), 1024)?, 1024, .Box)?)? }
                     place = got
                 } }
                 if place is .Some(k) { o.mesh.materials[now].art = .Some(k); o.mesh.materials[now].color = [1.0, 1.0, 1.0, 1.0] }

@@ -68,15 +68,36 @@ priv fn slips(a: [u8], b: [u8], mut rows: [u8]) -> u64 {
     let d = rows[wide + m].to_u64()
     if d > most { 99 } else { d }
 }
+/// The slips between the parts of `word`, split like a path, and the words of a text from `i` on, in order.
+priv fn trail(t: [u8], from: u64, word: [u8], mut rows: [u8]) -> u64 {
+    let (i, k, sum) = (from, 0u64, 0u64)
+    loop {
+        while k < word.len() && !letter(word[k]) { k += 1 }
+        if k == word.len() { return sum }
+        while i < t.len() && !letter(t[i]) { i += 1 }
+        let (part, at) = (k, i)
+        while k < word.len() && letter(word[k]) { k += 1 }
+        while i < t.len() && letter(t[i]) { i += 1 }
+        // In parts of one or two letters, such as v2, a slip would change everything.
+        let d: u64 = if k - part > 2 { slips(word[part..k], t[at..i], mut rows) } else if word[part..k].eq(t[at..i]) { 0 } else { 99 }
+        if d == 99 { return 99 }
+        sum += d
+    }
+}
 /// The best near match of `word` among the words of a text.
 priv fn near(t: [u8], word: [u8], name: (u64, u64), mut rows: [u8]) -> u64 {
     if word.len() < 3 { return score(t, word, name) }
+    let (some, split) = (false, false)
+    for c in word { if letter(c) { some = true } else { split = true } }
     let (best, from) = (0u64, 0u64)
     for i in 0..=t.len() {
         if i < t.len() && letter(t[i]) { continue }
         if i > from {
             let d = slips(word, t[from..i], mut rows)
-            if d < 99 { best = std.num.max(best, (if from >= name.0 && from < name.1 { 40u64 } else { 12u64 }) - d * 5) }
+            if some && split { d = std.num.min(d, trail(t, from, word, mut rows)) }
+            let top: u64 = if from >= name.0 && from < name.1 { 40 } else { 12 }
+            // Many parts can have more slips than there are points.
+            if d < 99 { best = std.num.max(best, top - std.num.min(d * 5, top - 1)) }
         }
         from = i + 1
     }
