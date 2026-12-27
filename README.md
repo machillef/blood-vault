@@ -15,7 +15,7 @@ Everything on this sheet is computed by [`fixtures/main.blood`](fixtures/main.bl
 
 ## Build
 
-Needs Blood 0.0.24 and what it needs to link programs.
+Needs Blood 0.0.25 and what it needs to link programs.
 
 ```sh
 ./blood.sh build vault.main -o build/blood-vault
