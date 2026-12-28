@@ -31,30 +31,33 @@ priv fn list_root(id: u32, r: Root, p: Place, mut out: Vec<Found>, mut rep: Repo
     let been: Set<(u64, u64)> = Set.new()
     while (try open.pop()).ok() is .Some(next) {
         let (dir, under) = next
-        let o = walk.Options.new([dir.clone()])
+        let o = walk.Options.from_strs([dir.clone()])
         o.hidden = r.hidden
         o.sorted = false
         o.excludes = globs.clone()
         o.gitignore = if r.gitignore { .Always } else { .Never }
         // A folder means the same on every machine: the user's own git settings do not count.
         o.ignore = walk.IgnoreOptions { no_ignore_global: true, no_ignore_parent: true }
-        let w = walk.Walk.new(o)
+        let w = walk.Walk.new(move o)
         let batch: Vec<(str, str)> = []
         while w.next() is .Some(e) {
-            let name = if under == "" { e.rel.clone() } else { "$under/${e.rel}" }
+            let .Some(rel) = (try e.rel.to_str()).ok() else { continue }
+            let .Some(epath) = (try e.path.to_str()).ok() else { continue }
+            let .Some(ename) = (try e.name.to_str()).ok() else { continue }
+            let name = if under == "" { rel } else { "$under/$rel" }
             if e.kind is .File {
-                if !r.noise && noise(extension(e.name)) { continue }
-                if inside(e.path, p.data) || inside(e.path, p.cache) { continue }
-                batch.push((e.path.clone(), name))
+                if !r.noise && noise(extension(ename)) { continue }
+                if inside(epath, p.data) || inside(epath, p.cache) { continue }
+                batch.push((epath, name))
             } else if e.kind is .Symlink {
-                let to = std.sys.Fs.resolve(e.path) catch { std.sys.IoError { .. } => { rep.links_broken += 1; continue } }
-                let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(e.path)) catch { std.sys.IoError { .. } => { rep.links_broken += 1; continue } }
+                let to = std.sys.Fs.resolve(epath) catch { std.sys.IoError { .. } => { rep.links_broken += 1; continue } }
+                let st = std.sys.Fs.stat_follow_os(e.path) catch { std.sys.IoError { .. } => { rep.links_broken += 1; continue } }
                 if inside(to, real) { rep.links_inside += 1; continue }
                 if !r.follow { rep.links_outside += 1; continue }
                 if st.kind is .Dir {
                     // One visit for each folder, and none for a folder above the root, so loops end.
                     if !inside(real, to) && been.insert((st.dev, st.inode)) { open.push((to, name)) }
-                } else if st.kind is .File && !(!r.noise && noise(extension(e.name))) {
+                } else if st.kind is .File && !(!r.noise && noise(extension(ename))) {
                     out.push(Found { root: id, rel: name, path: joined(r.path, name), size: st.len, mtime: st.modified.ns, ctime: st.changed.ns, ino: st.inode, dev: st.dev, linked: true })
                 }
             }
