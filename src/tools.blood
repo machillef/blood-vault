@@ -25,10 +25,10 @@ search: Find assets by words and filters. Words match paths, animation clip name
   sort text relevance, path, size, newest, triangles, pixels or seconds. Largest and newest come first. Defaults to relevance.
   limit number How many to return, up to 1000. Defaults to 20.
   offset number How many to skip.
-inspect: Everything known about one asset: size, format, dimensions, mesh numbers, bounds, clip names, sound length, hash, copies and tags. A file that changed since the last refresh is read again.
-  path text!* Path of the asset. A unique ending such as 'props/crate.glb' is enough.
-preview: Make a PNG picture of one asset: images scaled, 3D models drawn from the front and above, sounds as a wave, text as its first lines. Works without a GPU. Pictures are cached.
-  path text!* Path of the asset, or a unique ending of it.
+inspect: Everything known about one asset: size, format, dimensions, mesh numbers, bounds, clip names, sound length, hash, copies and tags. A file that changed since the last refresh, or an existing file path outside the index, is read directly from disk.
+  path text!* Path of the asset, a unique ending such as 'props/crate.glb', or an existing file path on disk.
+preview: Make a PNG picture of one asset: images scaled, 3D models drawn from the front and above, sounds as a wave, text as its first lines. Works without a GPU and also on existing file paths outside the index. Pictures are cached.
+  path text!* Path of the asset, a unique ending of it, or an existing file path on disk.
   size number Longest side in pixels, 32 to 2048. Defaults to 512.
   turn number 3D models: degrees to turn the model. Defaults to 0.
   out text Also save the picture here. Not inside an indexed folder.

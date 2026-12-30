@@ -919,6 +919,58 @@ def wav_codings(b):
 
 
 @test
+def direct_files_outside_the_index(b):
+    loose = b.dir / "zq_loose"
+    loose.mkdir()
+    pic = loose / "zq_bricks.png"
+    model = loose / "zq_crate.glb"
+    shutil.copy(b.art / "textures/bricks.png", pic)
+    shutil.copy(b.art / "models/crate.glb", model)
+    os.mkfifo(loose / "pipe.png")
+    # Even before the first scan, an existing file path works directly; missing paths and non-files do not.
+    info = b.ask("inspect", model)
+    assert info["indexed"] is False and "root" not in info and info["triangles"] == 12 and info["blake3_128"], info
+    prev = b.ask("preview", pic, "--size", 64)
+    assert prev["indexed"] is False and max(png_size(open(prev["picture"], "rb").read())) == 64, prev
+    assert "no files yet" in b.fails("inspect", loose / "missing.png").lower()
+    b.fails("inspect", loose)
+    b.fails("preview", loose / "pipe.png")
+
+    b.ask("scan", b.art)
+    # A new file inside an indexed root works immediately, without waiting for refresh.
+    fresh = b.art / "textures/fresh_unindexed.png"
+    shutil.copy(b.art / "textures/bricks.png", fresh)
+    fi = b.ask("inspect", fresh)
+    assert fi["indexed"] is False and fi["root"] == str(b.art) and fi["width"] == 512, fi
+    fp = b.ask("preview", fresh, "--size", 64)
+    assert fp["indexed"] is False and max(png_size(open(fp["picture"], "rb").read())) == 64, fp
+    b.fails("preview", fresh, "--out", b.art / "out.png")
+
+    # Outside indexed roots: CLI and MCP agree, and --out can never overwrite the source file or a hard link to it.
+    before = pic.read_bytes()
+    hard = b.dir / "hard_loose.png"
+    os.link(pic, hard)
+    b.fails("preview", pic, "--size", 64, "--out", pic)
+    b.fails("preview", pic, "--size", 64, "--out", hard)
+    assert pic.read_bytes() == before
+    cli_info = b.ask("inspect", model)
+    cli_prev = b.ask("preview", model, "--size", 64)
+    mcp_info, mcp_prev = b.mcp([("inspect", {"path": str(model)}), ("preview", {"path": str(model), "size": 64})])
+    assert not mcp_info.get("isError") and json.loads(mcp_info["content"][0]["text"]) == cli_info
+    assert not mcp_prev.get("isError") and json.loads(mcp_prev["content"][0]["text"]) == cli_prev
+    assert mcp_prev["content"][1]["type"] == "image" and png_size(base64.b64decode(mcp_prev["content"][1]["data"]))
+
+    # A direct glTF outside indexed roots still cannot read companion buffers above its own folder.
+    (b.dir / "secret.bin").write_bytes(triangle((0, 0, 0), (1, 0, 0), (0, 1, 0)))
+    esc = loose / "escape.gltf"
+    esc.write_text(json.dumps(gltf(buffers=[{"uri": "../secret.bin", "byteLength": 36}])))
+    assert "outside" in b.ask("preview", esc, "--size", 64)["not_drawn"]
+
+    # Usage log never records the direct path.
+    assert "zq_loose" not in b.log.read_text().lower()
+
+
+@test
 def tga_corners_and_palettes(b):
     pit = b.dir / "pit"
     pit.mkdir()

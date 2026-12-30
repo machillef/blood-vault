@@ -43,11 +43,11 @@ priv fn work(t: Tool, v: std.json.Value) -> Reply needs { std.sys.Fs, std.sys.En
             let s = State.load(p)?
             let ix = Index.open(p)
             let done = try {
-                if ix.n == 0 && name != "stats" { fail Fault { code: "empty_vault", says: "the vault holds no files yet", hint: "Add a folder first: scan with roots. If there were files before, refresh." } }
+                if ix.n == 0 && name != "stats" && name != "inspect" && name != "preview" { fail Fault { code: "empty_vault", says: "the vault holds no files yet", hint: "Add a folder first: scan with roots. If there were files before, refresh." } }
                 match name {
                     "search" => Reply { data: search(ix, s, v)? }
                     "inspect" => Reply { data: inspect(ix, s, v)? }
-                    "preview" => preview(p, ix, v)?
+                    "preview" => preview(p, ix, s, v)?
                     "contact-sheet" => sheet(p, ix, s, v)?
                     "duplicates" => Reply { data: duplicates(ix, s, v)? }
                     _ => Reply { data: stats(p, ix, s)? }
@@ -234,16 +234,54 @@ priv fn current(ix: Index, i: u64) -> (Asset, bool) needs { std.sys.Fs, std.sys.
     (Asset { root: a.root, path: a.path.clone(), rel: a.rel.clone(), size: st.len, mtime: st.modified.ns, ctime: st.changed.ns, hash: "", facts }, true)
 }
 
+/// One asset ready for inspect or preview: from the index, or directly from disk when it is not indexed yet.
+priv struct Target { asset: Asset, sandbox: str, root: str, slot: Option<u64>, late: bool }
+
+priv fn resolve_target(ix: Index, s: State, given: str) -> Target needs { std.sys.Fs, std.sys.Process } fails { Fault } {
+    if ix.n > 0 {
+        let got = try pick(ix, given)
+        match got {
+            .Ok(i) => {
+                let (asset, late) = current(ix, i)?
+                let root = ix.roots[asset.root.to_u64()].clone()
+                return Target { asset, sandbox: root.clone(), root, slot: .Some(i), late }
+            }
+            .Err(f) => if f.code != "no_asset" { fail f },
+        }
+    }
+    let real = std.sys.Fs.resolve(given) catch { std.sys.IoError { .. } => "" }
+    if real != "" {
+        if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(real))).ok() is .Some(st) {
+            if st.kind is .File {
+                let root = ""
+                let sandbox = std.path.parent(real) ?? "/"
+                for r in s.roots {
+                    let rr = std.sys.Fs.resolve(r.path) catch { std.sys.IoError { .. } => r.path.clone() }
+                    if inside(real, rr) { root = r.path.clone(); sandbox = rr; break }
+                    if inside(real, r.path) { root = r.path.clone(); sandbox = r.path.clone(); break }
+                }
+                let rel = if root != "" && real.len() > sandbox.len() + 1 && inside(real, sandbox) { real[sandbox.len() + 1..].clone() } else { leaf(real) }
+                let f = Found { root: 0, rel: rel.clone(), path: real.clone(), size: st.len, mtime: st.modified.ns, ctime: st.changed.ns, ino: st.inode, dev: st.dev, linked: false }
+                let facts = learn(f, sandbox)
+                return Target { asset: Asset { root: 0, path: real.clone(), rel, size: st.len, mtime: st.modified.ns, ctime: st.changed.ns, hash: "", facts }, sandbox, root, slot: .None, late: false }
+            }
+        }
+    }
+    if ix.n == 0 { fail Fault { code: "empty_vault", says: "the vault holds no files yet", hint: "Add a folder first: scan with roots. If there were files before, refresh." } }
+    fail Fault { code: "no_asset", says: "\"$given\" is not in the vault", hint: "Find it with search. If it is new, pass its path or refresh first." }
+}
+
 priv fn inspect(ix: Index, s: State, v: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Process } fails { Fault } {
-    let i = pick(ix, word(v, "path"))?
-    let (a, late) = current(ix, i)?
+    let t = resolve_target(ix, s, word(v, "path"))?
+    let a = t.asset
     let hash = a.hash.clone()
     if hash == "" { if hash_file(a.path) is .Some(h) { for b in h { hash.push(hex(b)) } } }
     let o = std.json.object()
-    o.push("root", text(ix.roots[a.root.to_u64()]))
+    if t.root != "" { o.push("root", text(t.root)) }
     o.push("blake3_128", text(hash))
-    if late { o.push("note", text("This file changed after the last refresh. These facts are fresh, the index is behind.")) }
-    if !late && a.facts.flags & TWIN != 0 {
+    if t.slot is .None { o.push("indexed", flag(false)) }
+    if t.late { o.push("note", text("This file changed after the last refresh. These facts are fresh, the index is behind.")) }
+    if t.slot is .Some(i) && !t.late && a.facts.flags & TWIN != 0 {
         let others: Vec<str> = []
         for k in 0..ix.n { if k != i && ix.flags(k) & TWIN != 0 && ix.n64(k, SIZE) == a.size && ix.n64(k, HASH) == ix.n64(i, HASH) && ix.n64(k, HASH + 8) == ix.n64(i, HASH + 8) { others.push(ix.path(k)) } }
         o.push("copies", words(others))
@@ -278,11 +316,17 @@ priv fn guarded(ix: Index) -> Vec<str> needs { std.sys.Fs } {
 }
 
 /// Copies a picture where the user wants it, but never over a source or into a folder that holds them.
-priv fn hand_out(ix: Index, out: str, bytes: [u8]) -> str needs { std.sys.Fs } fails { Fault } {
+priv fn hand_out(ix: Index, out: str, bytes: [u8], source: str) -> str needs { std.sys.Fs } fails { Fault } {
     let full = std.sys.Fs.resolve(out) catch { std.sys.IoError { .. } => fail Fault { code: "no_write", says: "the folder of $out does not exist" } }
     for r in guarded(ix) { if inside(full, r) { fail Fault { code: "read_only", says: "$full lies in the indexed folder $r, which is never written to", hint: "Choose a place outside, or leave out away." } } }
+    if source != "" && full == source { fail Fault { code: "read_only", says: "$full is the source file $source", hint: "Choose another name, or leave out away." } }
     // The same file can also have a name elsewhere, through a hard link or a mount.
     if (try std.sys.Fs.stat(full)).ok() is .Some(st) {
+        if source != "" {
+            if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(source))).ok() is .Some(src) {
+                if src.inode == st.inode && src.dev == st.dev { fail Fault { code: "read_only", says: "$full is the source file $source", hint: "Choose another name, or leave out away." } }
+            }
+        }
         for i in 0..ix.n {
             if ix.n64(i, INO) != st.inode || ix.n64(i, DEV) != st.dev { continue }
             let now = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(ix.path(i))) catch { std.sys.IoError { .. } => continue }
@@ -294,16 +338,18 @@ priv fn hand_out(ix: Index, out: str, bytes: [u8]) -> str needs { std.sys.Fs } f
     full
 }
 
-priv fn preview(p: Place, ix: Index, v: std.json.Value) -> Reply needs { std.sys.Fs, std.sys.Process } fails { Fault } {
-    let (a, _) = current(ix, pick(ix, word(v, "path"))?)?
+priv fn preview(p: Place, ix: Index, s: State, v: std.json.Value) -> Reply needs { std.sys.Fs, std.sys.Process } fails { Fault } {
+    let t = resolve_target(ix, s, word(v, "path"))?
+    let a = t.asset
     let side = std.num.clamp(number(v, "size", 512), 32, 2048).to_u32()
     let turn = at(v, "turn").as_f64() ?? 0.0
-    let shown = picture(p, a, ix.roots[a.root.to_u64()], side, turn - (turn / 360.0).floor() * 360.0)?
-    let path = if word(v, "out") != "" { hand_out(ix, word(v, "out"), shown.bytes)? } else { shown.path.clone() }
+    let shown = picture(p, a, t.sandbox, side, turn - (turn / 360.0).floor() * 360.0)?
+    let path = if word(v, "out") != "" { hand_out(ix, word(v, "out"), shown.bytes, a.path)? } else { shown.path.clone() }
     let o = std.json.object()
     o.push("picture", text(path))
     o.push("asset", text(a.path))
     o.push("gist", text(gist(a)))
+    if t.slot is .None { o.push("indexed", flag(false)) }
     if shown.trouble != "" { o.push("not_drawn", text(shown.trouble)) }
     Reply { data: o.finish(), picture: .Some(path) }
 }
@@ -324,7 +370,7 @@ priv fn sheet(p: Place, ix: Index, s: State, v: std.json.Value) -> Reply needs {
     let (img, troubles) = contact_sheet(p, assets, ix.roots, Sheet { title, note, columns: number(v, "columns", 0), cell: std.num.clamp(number(v, "cell", 220), 64, 512).to_u32(), first })?
     let bytes = png(img)?
     let path: str = ""
-    if word(v, "out") != "" { path = hand_out(ix, word(v, "out"), bytes)? } else {
+    if word(v, "out") != "" { path = hand_out(ix, word(v, "out"), bytes, "")? } else {
         private_dir(p.pictures())?
         let key = std.hash.blake3(bytes)
         path = "${p.pictures()}/sheet-"
