@@ -8,7 +8,7 @@ const DIM: u32 = 0x98a1ad
 /// One colour for each kind, in the order of KINDS.
 const TINTS: [u32; 11] = [0x62b6cb, 0xf2a65a, 0x8ac926, 0xe56b6f, 0xb79ced, 0x7aa2f7, 0xd9c5a0, 0x9fb3c8, 0xe0aaff, 0xc08552, 0x8a8f98]
 /// Raise this when pictures change, so that old ones are not shown.
-const EDITION: str = "3"
+const EDITION: str = "5"
 
 /// "12,044 tris · 3 clips": what tells an asset from its neighbours.
 pub fn gist(a: Asset) -> str {
@@ -183,7 +183,7 @@ priv fn wave(a: Asset, side: u32) -> image.Image needs { std.sys.Fs } fails { Br
 }
 
 /// The cached picture of an asset, drawn if it is not there yet. `trouble` says why it is only a card.
-pub struct Shown { pub path: str, pub bytes: Vec<u8>, pub trouble: str }
+pub struct Shown { pub path: str, pub bytes: Vec<u8>, pub trouble: str, pub uses: Map<str, str> }
 
 pub fn picture(p: Place, a: Asset, root: str, side: u32, turn: f64) -> Shown needs { std.sys.Fs } fails { Fault } {
     // The name stands for the content: of the asset, and for a model also of the files it names. Which files
@@ -197,7 +197,7 @@ pub fn picture(p: Place, a: Asset, root: str, side: u32, turn: f64) -> Shown nee
     let path = "${p.pictures()}/$name.png"
     let sorry = "${p.pictures()}/$name.txt"
     let had = (try std.sys.Fs.read(path)).ok()
-    if had is .Some(bytes) { if bytes.len() > 0 { return Shown { path, bytes: bytes.clone(), trouble: if std.sys.Fs.exists(sorry) ?? false { std.sys.Fs.read_text(sorry) ?? "" } else { "" } } } }
+    if had is .Some(bytes) { if bytes.len() > 0 { return Shown { path, bytes: bytes.clone(), trouble: if std.sys.Fs.exists(sorry) ?? false { std.sys.Fs.read_text(sorry) ?? "" } else { "" }, uses: used } } }
     private_dir(p.cache)?
     private_dir(p.pictures())?
     let trouble: str = ""
@@ -214,7 +214,7 @@ pub fn picture(p: Place, a: Asset, root: str, side: u32, turn: f64) -> Shown nee
     }
     if trouble != "" { write_private(sorry, trouble)? }
     write_private(path, bytes)?
-    Shown { path, bytes, trouble }
+    Shown { path, bytes, trouble, uses: move l.uses }
 }
 
 priv fn short(s: str) -> str {

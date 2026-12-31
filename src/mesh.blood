@@ -60,6 +60,8 @@ pub struct Load {
     pub uses: Map<str, str> = Map.new()
     /// Pictures that are loaded, by what the model calls them.
     pub arts: Map<str, u64> = Map.new()
+    /// Meshopt views shared by accessors that each take only part of the data.
+    pub unpacked: Map<u64, Vec<u8>> = Map.new()
 }
 pub fn Load.spend(mut l: Load, n: u64) fails { Broken } {
     if n > l.left { fail Broken { says: "the model needs too much memory" } }

@@ -705,6 +705,201 @@ def peak(b, *args):
     return json.loads(out), used.ru_maxrss / 1024
 
 
+def glb(doc, body):
+    def chunk(tag, data, pad):
+        data += pad * (-len(data) % 4)
+        return struct.pack("<I4s", len(data), tag) + data
+    parts = chunk(b"JSON", json.dumps(doc).encode(), b" ") + chunk(b"BIN\0", body, b"\0")
+    return struct.pack("<4sII", b"glTF", 2, 12 + len(parts)) + parts
+
+
+DRACO = "KHR_draco_mesh_compression"
+EXT, KHR = "EXT_meshopt_compression", "KHR_meshopt_compression"
+
+
+def grid(codec):
+    """Our 5x5 grid. The two tiny streams are the BIN chunks of the plain grid encoded with Needle v0.1.0."""
+    doc = gltf(25)
+    part = doc["meshes"][0]["primitives"][0]
+    part["indices"] = 1
+    doc["accessors"][0]["max"] = [4, 4, 0]
+    doc["accessors"].append(dict(bufferView=1, componentType=5123, count=96, type="SCALAR"))
+    doc["bufferViews"].append(dict(buffer=0, byteOffset=300, byteLength=192))
+    doc["buffers"] = [dict(byteLength=492)]
+    if not codec:
+        vertices = triangle(*[(x, y, 0) for y in range(5) for x in range(5)])
+        indices = [i + d for i in range(20) if i % 5 < 4 for d in (0, 1, 5, 1, 6, 5)]
+        return doc, vertices + struct.pack("<96H", *indices)
+    doc["extensionsUsed"] = doc["extensionsRequired"] = [codec]
+    if codec == DRACO:
+        body = base64.b64decode("RFJBQ08CAgEBAAAAGSAAIAMACu/T6lOt6lPVqhr/AREB/wAAAQAJAwAAAgEBAQAPAxUuPQonIQWRAgaopnTq/6H///8PAPx//w8AAED/BwBAgAgAAEQABAQCAAAAAP8/AAAAAAAAAAAAAAAAAAAAAIBADgA=")
+        for a in doc["accessors"]: del a["bufferView"]
+        part["extensions"] = {codec: dict(bufferView=0, attributes=dict(POSITION=0))}
+        doc["bufferViews"] = [dict(buffer=0, byteLength=115)]
+    else:
+        body = base64.b64decode("oAAHAEA/QEB/gD+AAD9/QIA/gA//AAA/f0B/wEAAAAAHAABAAD+AP0B/QEBAAD9Av/8DwABAQEBAP0AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAPMAAADzAAAA8wAAAOHwEBAgIDARUABAEaAQEmAgEfQgAxCQEf4AEvYCUOABEHUAdodWZ3iphmWJaJgBaQAAAAA=")
+        doc["buffers"].append(dict(byteLength=492, extensions={codec: dict(fallback=True)}))
+        v, i = doc["bufferViews"]
+        v.update(buffer=1, byteStride=12, extensions={codec: dict(buffer=0, byteLength=97, byteStride=12, count=25, mode="ATTRIBUTES", filter="EXPONENTIAL")})
+        i.update(buffer=1, extensions={codec: dict(buffer=0, byteOffset=100, byteLength=50, byteStride=2, count=96, mode="TRIANGLES")})
+    doc["buffers"][0]["byteLength"] = len(body)
+    return doc, body
+
+
+@test
+def compressed_models(b):
+    pit = b.dir / "models"
+    pit.mkdir()
+    for codec in ("", DRACO, EXT, KHR):
+        doc, data = grid(codec)
+        doc["nodes"][0]["rotation"] = [0, 0.3827, 0, 0.9239]
+        (pit / f"{codec or 'plain'}.glb").write_bytes(glb(doc, data))
+    before = snapshot(pit)
+    b.ask("scan", pit)
+    sheet = b.ask("contact-sheet", "--kind", "model", "--cell", 80)
+    assert sheet["shown"] == 4 and all("not_drawn" not in a for a in sheet["assets"]), sheet
+    plain, error, _ = shown(b, pit / "plain.glb")
+    assert not error and png_size(plain) == (96, 96)
+    for codec in (DRACO, EXT, KHR):
+        p = pit / f"{codec}.glb"
+        info = b.ask("inspect", p)
+        # The scan uses the transformed accessor box even though the stream is decodable.
+        assert (info["vertices"], info["triangles"], info.get("note")) == (25, 32, "bounds are rough"), info
+        image, error, _ = shown(b, p)
+        assert not error and image == plain, (codec, error)
+        assert shown(b, p, "--turn", 80)[0] != plain
+    assert snapshot(pit) == before
+
+
+@test
+def shared_meshopt_view(b):
+    # Many instances use a slice of one index stream. Expanding it per instance
+    # would exhaust the 512 MiB load budget. Its first three indices are degenerate.
+    path = b.dir / "triangle.glb"
+    data = triangle((0, 0, 0), (1, 0, 0), (0, 1, 0))
+    doc = gltf(buffers=[dict(byteLength=len(data))])
+    path.write_bytes(glb(doc, data))
+    expected, error, _ = shown(b, path)
+    assert not error
+    count = 1 << 20
+    stream = b"\xd1\x00\x00\x04\x04" + bytes(count)  # 0, 0, 1, 2, then repeated 2 and four tail bytes
+    doc["extensionsUsed"] = doc["extensionsRequired"] = [KHR]
+    doc["nodes"] = [{"mesh": 0}] * 180
+    doc["scenes"][0]["nodes"] = list(range(180))
+    doc["meshes"][0]["primitives"][0]["indices"] = 1
+    doc["accessors"].append(dict(bufferView=1, byteOffset=2, count=3, componentType=5123, type="SCALAR"))
+    source = dict(buffer=0, byteOffset=len(data), byteLength=len(stream), byteStride=2, count=count, mode="INDICES")
+    doc["bufferViews"].append(dict(buffer=1, byteLength=2 * count, extensions={KHR: source}))
+    doc["buffers"] = [dict(byteLength=len(data + stream)), dict(byteLength=2 * count, extensions={KHR: dict(fallback=True)})]
+    path.write_bytes(glb(doc, data + stream))
+    assert shown(b, path)[:2] == (expected, "")
+
+
+@test
+def draco_attribute_ids(b):
+    """Sequential Draco 2.2: normals first, different IDs from field and accessor indices."""
+    doc, plain = grid("")
+    part = doc["meshes"][0]["primitives"][0]
+    part["attributes"]["NORMAL"] = 2
+    doc["accessors"].append(dict(bufferView=2, componentType=5126, count=25, type="VEC3"))
+    normals = triangle(*([(0, 1, 0)] * 25))
+    doc["bufferViews"].append(dict(buffer=0, byteOffset=len(plain), byteLength=len(normals)))
+    doc["buffers"][0]["byteLength"] += len(normals)
+    path = b.dir / "grid.glb"
+    path.write_bytes(glb(doc, plain + normals))
+    expected, error, _ = shown(b, path)
+    assert not error
+    header = b"DRACO" + bytes([2, 2, 1, 0, 0, 0, 32, 25, 1])
+    fields = bytes([1, 2, 1, 9, 3, 0, 2, 0, 9, 3, 0, 7, 0, 0])
+    body = header + bytes(struct.unpack("<96H", plain[300:])) + fields + normals + plain[:300]
+    doc["extensionsUsed"] = doc["extensionsRequired"] = [DRACO]
+    part["extensions"] = {DRACO: dict(bufferView=0, attributes=dict(POSITION=7, NORMAL=2))}
+    for a in doc["accessors"]: del a["bufferView"]
+    doc["buffers"] = [dict(byteLength=len(body))]
+    doc["bufferViews"] = [dict(buffer=0, byteLength=len(body))]
+    path.write_bytes(glb(doc, body))
+    assert shown(b, path)[:2] == (expected, "")
+    part["extensions"][DRACO]["attributes"]["POSITION"] = 8
+    path.write_bytes(glb(doc, body))
+    assert "Draco" in shown(b, path)[1]
+
+
+@test
+def bad_compressed_models(b):
+    pit = b.dir / "models"
+    pit.mkdir()
+    for codec in (DRACO, EXT, KHR):
+        doc, data = grid(codec)
+        # Preserve both headers and valid GLB ranges. The decoder sees a truncated stream.
+        stream = doc["bufferViews"][0] if codec == DRACO else doc["bufferViews"][0]["extensions"][codec]
+        stream["byteLength"] -= 16
+        (pit / f"bad-{codec}.glb").write_bytes(glb(doc, data))
+        stream["byteLength"] += 16
+        if codec == DRACO:
+            doc["accessors"][1]["count"] = 300_000_000
+        else:
+            # Even a tiny slice of an enormous view needs the full decoded buffer.
+            doc["bufferViews"][0]["extensions"][codec]["count"] = 50_000_000
+            doc["bufferViews"][0]["byteLength"] = 600_000_000
+            doc["buffers"][1]["byteLength"] = 600_000_000
+        (pit / f"large-{codec}.glb").write_bytes(glb(doc, data))
+    (pit / "good.glb").write_bytes(glb(*grid(DRACO)))
+    b.ask("scan", pit)
+    for p in pit.glob("large-*"):
+        got, mb = peak(b, "preview", p, "--size", 64)
+        assert "memory" in got["not_drawn"] and mb < 120, (got, mb)
+    sheet, good = b.mcp([("contact-sheet", {"cell": 96}), ("preview", {"path": "good.glb", "size": 128})])
+    rows = json.loads(sheet["content"][0]["text"])["assets"]
+    assert len(rows) == 7
+    for row in rows:
+        name = Path(row["path"]).name
+        if name == "good.glb": assert "not_drawn" not in row
+        elif name.startswith("large-"): assert "memory" in row["not_drawn"]
+        else: assert ("Draco" if DRACO in name else "meshopt") in row["not_drawn"]
+    assert "not_drawn" not in json.loads(good["content"][0]["text"])
+    assert png_size(base64.b64decode(good["content"][1]["data"])) == (128, 128)
+
+
+@test
+def compressed_companions(b):
+    pit = b.dir / "models"
+    pit.mkdir()
+    for codec in (DRACO, EXT):
+        doc, data = grid(codec)
+        outside = b.dir / "outside.bin"
+        outside.write_bytes(data)
+        path, buf = pit / f"{codec}.gltf", pit / f"{codec}.bin"
+        doc["buffers"][0]["uri"] = buf.name
+        path.write_text(json.dumps(doc))
+        buf.symlink_to(outside)
+        assert "outside" in shown(b, path)[1]
+        buf.unlink()
+        buf.write_bytes(data)
+        alias = b.dir / f"{codec}.png"
+        os.link(buf, alias)
+        image = pit / f"{codec}.png"
+        shutil.copy(b.art / "textures/bricks.png", image)
+        doc.update(images=[dict(uri=image.name)], textures=[dict(source=0)],
+                   materials=[dict(pbrMetallicRoughness=dict(baseColorTexture=dict(index=0)))])
+        doc["meshes"][0]["primitives"][0]["material"] = 0
+        path.write_text(json.dumps(doc))
+        before = snapshot(pit)
+        # The model is outside the index. Protect its inputs on fresh and cached draws.
+        for out in (image, alias):
+            assert "source file" in b.fails("preview", path, "--size", 96, "--out", out)
+        assert not shown(b, path)[1]
+        assert not shown(b, path, "--out", b.dir / "copy.png")[1]
+        assert snapshot(pit) == before
+        buf.write_bytes(bytes(len(data)))
+        assert shown(b, path)[1]
+        # An early failure must protect images even before the material is read.
+        buf.unlink()
+        before = snapshot(pit)
+        for _ in range(2):  # newly drawn and cached failure cards
+            assert "source file" in b.fails("preview", path, "--size", 128, "--out", image)
+        assert snapshot(pit) == before
+
+
 @test
 def small_models_cannot_fill_the_memory(b):
     pit = b.dir / "pit"

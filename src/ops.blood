@@ -316,13 +316,16 @@ priv fn guarded(ix: Index) -> Vec<str> needs { std.sys.Fs } {
 }
 
 /// Copies a picture where the user wants it, but never over a source or into a folder that holds them.
-priv fn hand_out(ix: Index, out: str, bytes: [u8], source: str) -> str needs { std.sys.Fs } fails { Fault } {
+priv fn hand_out(ix: Index, out: str, bytes: [u8], sources: [str]) -> str needs { std.sys.Fs } fails { Fault } {
     let full = std.sys.Fs.resolve(out) catch { std.sys.IoError { .. } => fail Fault { code: "no_write", says: "the folder of $out does not exist" } }
     for r in guarded(ix) { if inside(full, r) { fail Fault { code: "read_only", says: "$full lies in the indexed folder $r, which is never written to", hint: "Choose a place outside, or leave out away." } } }
-    if source != "" && full == source { fail Fault { code: "read_only", says: "$full is the source file $source", hint: "Choose another name, or leave out away." } }
+    // A direct model outside the index can also name buffers and texture files.
+    for source in sources {
+        if full == source || full == (std.sys.Fs.resolve(source) ?? "") { fail Fault { code: "read_only", says: "$full is the source file $source", hint: "Choose another name, or leave out away." } }
+    }
     // The same file can also have a name elsewhere, through a hard link or a mount.
     if (try std.sys.Fs.stat(full)).ok() is .Some(st) {
-        if source != "" {
+        for source in sources {
             if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(source))).ok() is .Some(src) {
                 if src.inode == st.inode && src.dev == st.dev { fail Fault { code: "read_only", says: "$full is the source file $source", hint: "Choose another name, or leave out away." } }
             }
@@ -344,7 +347,11 @@ priv fn preview(p: Place, ix: Index, s: State, v: std.json.Value) -> Reply needs
     let side = std.num.clamp(number(v, "size", 512), 32, 2048).to_u32()
     let turn = at(v, "turn").as_f64() ?? 0.0
     let shown = picture(p, a, t.sandbox, side, turn - (turn / 360.0).floor() * 360.0)?
-    let path = if word(v, "out") != "" { hand_out(ix, word(v, "out"), shown.bytes, a.path)? } else { shown.path.clone() }
+    let path = if word(v, "out") != "" {
+        let sources = shown.uses.keys()
+        sources.push(a.path.clone())
+        hand_out(ix, word(v, "out"), shown.bytes, sources)?
+    } else { shown.path.clone() }
     let o = std.json.object()
     o.push("picture", text(path))
     o.push("asset", text(a.path))
@@ -370,7 +377,7 @@ priv fn sheet(p: Place, ix: Index, s: State, v: std.json.Value) -> Reply needs {
     let (img, troubles) = contact_sheet(p, assets, ix.roots, Sheet { title, note, columns: number(v, "columns", 0), cell: std.num.clamp(number(v, "cell", 220), 64, 512).to_u32(), first })?
     let bytes = png(img)?
     let path: str = ""
-    if word(v, "out") != "" { path = hand_out(ix, word(v, "out"), bytes, "")? } else {
+    if word(v, "out") != "" { path = hand_out(ix, word(v, "out"), bytes, [])? } else {
         private_dir(p.pictures())?
         let key = std.hash.blake3(bytes)
         path = "${p.pictures()}/sheet-"
