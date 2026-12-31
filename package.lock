@@ -1,6 +1,24 @@
 Lock {
   deps: [
     LockedDep {
+      name: "blood_draco"
+      url: "https://github.com/needle-tools/blood-3d-formats.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.1.0"
+      commit: "743b8de1b84009b2f185819ad72fe412a41a4245"
+      hash: "blake3:e61220e90eb93ab0937a105dce502f15b0162c10d750ac4460c2a77245914422"
+      path: "draco"
+    }
+    LockedDep {
+      name: "blood_meshopt"
+      url: "https://github.com/needle-tools/blood-3d-formats.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.1.0"
+      commit: "743b8de1b84009b2f185819ad72fe412a41a4245"
+      hash: "blake3:60b53bd8a1fb6eda7e1cefb0b1799b4e139ecc4873e8e174a0c2b4f821866857"
+      path: "meshopt"
+    }
+    LockedDep {
       name: "flac"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"

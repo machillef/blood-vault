@@ -1,6 +1,5 @@
 /// glTF 2.0, as .glb and .gltf. Counts come from the JSON alone. Geometry is read only for previews and
-/// for the bounds of rotated or skinned models. Every number of the file is checked, since a scan meets
-/// broken files.
+/// for the bounds of uncompressed rotated or skinned models. A scan never decompresses geometry.
 namespace vault
 
 /// Why a part of a file cannot be used.
@@ -151,14 +150,10 @@ priv fn Gltf.load(mut g: Gltf, mut l: Load) needs { std.sys.Fs } fails { Broken 
     }
 }
 
-/// `n` bytes of a buffer view from `skip` on.
-priv fn Gltf.view(g: Gltf, fd: std.os.Fd, id: u64, skip: u64, n: u64, mut l: Load) -> std.bytes.Bytes needs { std.sys.Fs } fails { Broken } {
-    let v = nth(all(g.doc.root(), "bufferViews")?, id)?
-    if v.get("extensions") is .Some(x) { if x.get("EXT_meshopt_compression") is .Some(_) { fail Broken { says: "meshopt compression is not supported" } } }
-    if skip + n > need(v, "byteLength")? { fail Broken { says: "bufferViews[$id] is too short" } }
-    let at = num(v, "byteOffset", 0)? + skip
-    let buffer = num(v, "buffer", 0)?
-    let place = if buffer < g.buffers.len() { g.buffers[buffer] } else { 0 }
+/// Plain views and compressed streams use the same checked buffers. Only buffer zero can be the BIN chunk.
+priv fn Gltf.range(g: Gltf, fd: std.os.Fd, buffer: u64, at: u64, n: u64, mut l: Load) -> std.bytes.Bytes needs { std.sys.Fs } fails { Broken } {
+    if buffer >= g.buffers.len() || at + n > need(nth(all(g.doc.root(), "buffers")?, buffer)?, "byteLength")? { fail Broken { says: "buffers[$buffer] is missing or too short" } }
+    let place = g.buffers[buffer]
     l.spend(n)?
     if place > 0 {
         if at + n > g.loaded[place - 1].len() { fail Broken { says: "buffers[$buffer] is too short" } }
@@ -166,8 +161,53 @@ priv fn Gltf.view(g: Gltf, fd: std.os.Fd, id: u64, skip: u64, n: u64, mut l: Loa
         out.push_bytes(g.loaded[place - 1].view_of()[at..at + n])
         return out
     }
-    if g.bin == 0 || at + n > g.bin_len { fail Broken { says: "buffers[$buffer] is too short" } }
+    if buffer != 0 || g.bin == 0 || at + n > g.bin_len { fail Broken { says: "buffers[$buffer] is too short" } }
     cut(fd, g.bin + at, n)?
+}
+
+priv fn meshopt(v: std.json.DocNode) -> str {
+    if v.get("extensions") is .Some(x) {
+        for key in ["EXT_meshopt_compression", "KHR_meshopt_compression"] { if x.get(key) is .Some(_) { return key.clone() } }
+    }
+    ""
+}
+
+/// `n` bytes of a buffer view from `skip` on. A meshopt view has its own source range and
+/// must be decoded in full even for a single interleaved accessor.
+priv fn Gltf.view(g: Gltf, fd: std.os.Fd, id: u64, skip: u64, n: u64, mut l: Load) -> std.bytes.Bytes needs { std.sys.Fs } fails { Broken } {
+    let v = nth(all(g.doc.root(), "bufferViews")?, id)?
+    let size = need(v, "byteLength")?
+    if skip + n > size { fail Broken { says: "bufferViews[$id] is too short" } }
+    let codec = meshopt(v)
+    if codec == "" {
+        return g.range(fd, num(v, "buffer", 0)?, num(v, "byteOffset", 0)? + skip, n, mut l)?
+    }
+    if n < size {
+        l.spend(n)?
+        if l.unpacked.get_view(id) is .Some(data) { return std.bytes.Bytes.from_vec(data.view_of()[skip..skip + n].to_vec()) }
+    }
+    let x = all(all(v, "extensions")?, codec)?
+    let count = need(x, "count")?
+    let step = need(x, "byteStride")?
+    if step == 0 || step > 256 || count == 0 || count * step != size || num(v, "byteStride", step)? != step {
+        fail Broken { says: "bufferViews[$id] has an invalid meshopt size or stride" }
+    }
+    let mode: u32 = match txt(x, "mode") {
+        "ATTRIBUTES" => 0, "TRIANGLES" => 1, "INDICES" => 2
+        _ => fail Broken { says: "unknown meshopt mode" }
+    }
+    let filter: u32 = match (if x.get("filter") is .Some(_) { txt(x, "filter") } else { "NONE" }) {
+        "NONE" => 0, "OCTAHEDRAL" => 1, "QUATERNION" => 2, "EXPONENTIAL" => 3, "COLOR" => 4
+        _ => fail Broken { says: "unknown meshopt filter" }
+    }
+    // The load budget also keeps count in range for the decoder.
+    l.spend(size)?
+    let src = g.range(fd, need(x, "buffer")?, num(x, "byteOffset", 0)?, need(x, "byteLength")?, mut l)?
+    let .Some(data) = blood_meshopt.decode(src, mode, filter, count.to_u32(), step.to_u32()) else { fail Broken { says: "bufferViews[$id] has damaged meshopt data" } }
+    if size == n { return std.bytes.Bytes.from_vec(move data) }
+    let out = std.bytes.Bytes.from_vec(data.view_of()[skip..skip + n].to_vec())
+    l.unpacked.insert(id, move data)
+    out
 }
 
 priv fn lanes(kind: str) -> u64 { match kind { "SCALAR" => 1, "VEC2" => 2, "VEC3" => 3, "VEC4" => 4, "MAT4" => 16, _ => 0 } }
@@ -186,8 +226,74 @@ priv fn read_one(b: [u8], i: u64, component: u64) -> f64 {
     }
 }
 
-/// All numbers of an accessor, `want` for each element.
-priv fn Gltf.numbers(g: Gltf, fd: std.os.Fd, id: u64, want: u64, mut l: Load) -> Vec<f32> needs { std.sys.Fs } fails { Broken } {
+/// One primitive, with glTF semantics mapped to fields by Draco's unique IDs.
+priv struct Draco { mesh: blood_draco.DecodedMesh, fields: Map<str, u64> }
+
+/// The sequential codec has a point count independent of the triangle limit passed to
+/// decode. Read the two leading counts before it can allocate storage for either.
+priv fn draco_count(b: [u8], mut at: u64) -> u64 fails { Broken } {
+    let n: u64 = 0
+    for k in 0..5u64 {
+        if at >= b.len() { break }
+        let v = b[at].to_u64()
+        at += 1
+        n |= (v & 127) << (k * 7)
+        if v < 128 { return n }
+    }
+    fail Broken { says: "damaged Draco header" }
+}
+
+priv fn Gltf.draco(g: Gltf, fd: std.os.Fd, p: std.json.DocNode, mode: u64, mut l: Load) -> Option<Draco> needs { std.sys.Fs } fails { Broken } {
+    let .Some(ext) = p.get("extensions") else { return .None }
+    let .Some(x) = ext.get("KHR_draco_mesh_compression") else { return .None }
+    let attrs = all(p, "attributes")?
+    let accessors = all(g.doc.root(), "accessors")?
+    let points = need(nth(accessors, need(attrs, "POSITION")?)?, "count")?
+    let corners = if p.get("indices") is .Some(_) { need(nth(accessors, need(p, "indices")?)?, "count")? } else { points }
+    if mode == 6 || points == 0 || corners < 3 || (mode == 4 && corners % 3 != 0) { fail Broken { says: "invalid Draco triangles" } }
+    let faces = if mode == 4 { corners / 3 } else { corners - 2 }
+    let mapping = all(x, "attributes")?
+    if !mapping.is_object() || mapping.len() == 0 { fail Broken { says: "missing Draco attributes" } }
+    // Reserve working room for the corner table, indices and point maps. Each glTF
+    // attribute can also need four 32-bit components of both deltas and values per point.
+    l.spend(faces * 128 + points * 64)?
+    l.spend(points * 32 * mapping.len())?
+    let view = need(x, "bufferView")?
+    let size = need(nth(all(g.doc.root(), "bufferViews")?, view)?, "byteLength")?
+    let bytes = g.view(fd, view, 0, size, mut l)?
+    let b = bytes.view_of()
+    if b.len() < 14 || !b[..5].eq(b"DRACO") { fail Broken { says: "damaged Draco header" } }
+    let at = if b[8] == 0 { 11u64 } else { 12u64 }
+    let first = draco_count(b, mut at)?
+    let second = draco_count(b, mut at)?
+    if b[8] == 0 {
+        if first != faces || second != points { fail Broken { says: "Draco counts disagree with the accessors" } }
+    } else {
+        if second != faces || at >= b.len() { fail Broken { says: "invalid Draco surface" } }
+        // Edgebreaker can keep another corner table for each seam layer.
+        l.spend(faces * 64 * b[at].to_u64())?
+    }
+    let .Some(mesh) = blood_draco.decode(b, faces) else { fail Broken { says: "damaged or unsupported Draco data" } }
+    if mesh.points != points || mesh.indices.len() != faces * 3 { fail Broken { says: "Draco counts disagree with the accessors" } }
+    let fields: Map<str, u64> = Map.new()
+    let it = mapping.fields()
+    while it.next(mapping) is .Some(field) {
+        let name = field.key_str()
+        let id = field.value.as_u64() ?? HUGE
+        let a = nth(accessors, need(attrs, name)?)?
+        let i: u64 = 0
+        while i < mesh.fields.len() && mesh.fields[i].id != id { i += 1 }
+        if i == mesh.fields.len() || id >= HUGE || need(a, "count")? != points || lanes(txt(a, "type")) != mesh.fields[i].size {
+            fail Broken { says: "Draco attribute $name disagrees with its accessor" }
+        }
+        fields.insert(name, i)
+    }
+    .Some(Draco { mesh, fields })
+}
+
+/// All numbers of an accessor, `want` for each element. A primitive may mix plain
+/// attributes and Draco attributes. Both use the same component and normalization rules.
+priv fn Gltf.numbers(g: Gltf, fd: std.os.Fd, id: u64, want: u64, packed: Option<Draco>, name: str, mut l: Load) -> Vec<f32> needs { std.sys.Fs } fails { Broken } {
     let a = nth(all(g.doc.root(), "accessors")?, id)?
     let n = need(a, "count")?
     let component = need(a, "componentType")?
@@ -197,12 +303,23 @@ priv fn Gltf.numbers(g: Gltf, fd: std.os.Fd, id: u64, want: u64, mut l: Load) ->
     if a.get("sparse") is .Some(_) { fail Broken { says: "sparse accessors are not supported" } }
     if n == 0 { return [] }
     l.spend(n * want * 4)?
-    let .Some(_) = a.get("bufferView") else { return Vec.filled(n * want, 0.0f32) }
-    let view = need(a, "bufferView")?
-    let given = num(nth(all(g.doc.root(), "bufferViews")?, view)?, "byteStride", 0)?
-    let step = if given == 0 { have * wide } else { given }
-    if step < have * wide || step > 4096 { fail Broken { says: "bufferViews[$view] has a wrong stride" } }
-    let bytes = g.view(fd, view, num(a, "byteOffset", 0)?, step * (n - 1) + have * wide, mut l)?
+    let step = have * wide
+    let bytes = std.bytes.Bytes.new()
+    if packed is .Some(d) {
+        if d.fields.lookup(name) is .Some(i) {
+            l.spend(n * step)?
+            bytes = std.bytes.Bytes.zeroed(n * step)
+            if !d.mesh.write(i, component.to_u32(), have, step, mut bytes.slice_mut(0, n * step)) { fail Broken { says: "invalid Draco attribute $name" } }
+        }
+    }
+    if bytes.len() == 0 {
+        let .Some(_) = a.get("bufferView") else { return Vec.filled(n * want, 0.0f32) }
+        let view = need(a, "bufferView")?
+        let given = num(nth(all(g.doc.root(), "bufferViews")?, view)?, "byteStride", 0)?
+        if given != 0 { step = given }
+        if step < have * wide || step > 4096 { fail Broken { says: "bufferViews[$view] has a wrong stride" } }
+        bytes = g.view(fd, view, num(a, "byteOffset", 0)?, step * (n - 1) + have * wide, mut l)?
+    }
     let b = bytes.view_of()
     let normal = if a.get("normalized") is .Some(x) { x.as_bool() ?? false } else { false }
     let by = if normal { 1.0 / scale_of(component) } else { 1.0 }
@@ -217,6 +334,7 @@ priv fn Gltf.indices(g: Gltf, fd: std.os.Fd, id: u64, mut l: Load) -> Vec<u32> n
     let wide = width_of(component)
     if wide == 0 || n * wide > HEAVY { fail Broken { says: "accessors[$id] has an unexpected shape" } }
     if n == 0 { return [] }
+    l.spend(n * 4)?
     let bytes = g.view(fd, need(a, "bufferView")?, num(a, "byteOffset", 0)?, n * wide, mut l)?
     let b = bytes.view_of()
     [read_one(b, i * wide, component).to_u32() for i in 0..n]
@@ -268,11 +386,13 @@ pub fn Gltf.facts(mut g: Gltf, fd: std.os.Fd, mut x: Facts) needs { std.sys.Fs }
         x.clips.push(if name == "" { "clip ${i + 1}" } else { name })
     }
     let counted: Set<u64> = Set.new()
+    let compressed = false
     let (vertices, triangles) = (0u64, 0u64)
     for m in 0..g.items("meshes") {
         let .Some(ps) = nth(all(g.doc.root(), "meshes")?, m)?.get("primitives") else { continue }
         for i in 0..ps.len() {
             let .Some(p) = ps.at(i) else { continue }
+            if p.get("extensions") is .Some(ext) { if ext.get("KHR_draco_mesh_compression") is .Some(_) { compressed = true } }
             let .Some(attributes) = p.get("attributes") else { continue }
             let .Some(_) = attributes.get("POSITION") else { continue }
             let id = need(attributes, "POSITION")?
@@ -313,10 +433,15 @@ pub fn Gltf.facts(mut g: Gltf, fd: std.os.Fd, mut x: Facts) needs { std.sys.Fs }
     let boxed = low[0].is_finite() && high[0].is_finite()
     for d in 0..3 { if boxed { x.low[d] = low[d].to_f32(); x.high[d] = high[d].to_f32() } }
     if !exact && x.triangles > 0 {
+        // Check the actual extensions, even if extensionsUsed is missing.
+        if g.doc.root().get("bufferViews") is .Some(views) {
+            let it = views.elems()
+            while it.next(views) is .Some(v) { if meshopt(v) != "" { compressed = true; break } }
+        }
         // The corners of a turned box reach too far, and a skin moves its mesh: measure the vertices.
         // A scan does this for many models at once, so each gets less.
         let l = Load { left: HEAVY / 4 }
-        let real = (try g.mesh(fd, false, mut l)).ok()
+        let real: Option<Mesh> = if compressed { .None } else { (try g.mesh(fd, false, mut l)).ok() }
         if real is .Some(m) { if m.bounds() is .Some(b) { x.low = b.0; x.high = b.1; boxed = true } }
         else if boxed { x.note = "bounds are rough" }
     }
@@ -375,7 +500,7 @@ pub fn Gltf.mesh(mut g: Gltf, fd: std.os.Fd, art: bool, mut l: Load) -> Mesh nee
         if node.get("skin") is .Some(_) {
             let skin = nth(all(g.doc.root(), "skins")?, need(node, "skin")?)?
             let .Some(joints) = skin.get("joints") else { fail Broken { says: "a skin has no joints" } }
-            let inverse: Vec<f32> = if skin.get("inverseBindMatrices") is .Some(_) { g.numbers(fd, need(skin, "inverseBindMatrices")?, 16, mut l)? } else { [] }
+            let inverse: Vec<f32> = if skin.get("inverseBindMatrices") is .Some(_) { g.numbers(fd, need(skin, "inverseBindMatrices")?, 16, .None, "", mut l)? } else { [] }
             for j in 0..joints.len() {
                 let id = if joints.at(j) is .Some(x) { x.as_u64() ?? HUGE } else { HUGE }
                 if id >= world.len() { fail Broken { says: "a skin names a missing joint" } }
@@ -388,17 +513,17 @@ pub fn Gltf.mesh(mut g: Gltf, fd: std.os.Fd, art: bool, mut l: Load) -> Mesh nee
             let .Some(p) = ps.at(k) else { continue }
             let mode = num(p, "mode", 4)?
             if mode < 4 || mode > 6 { continue }
-            if p.get("extensions") is .Some(x) { if x.get("KHR_draco_mesh_compression") is .Some(_) { fail Broken { says: "Draco compression is not supported" } } }
             let .Some(attributes) = p.get("attributes") else { continue }
             let .Some(_) = attributes.get("POSITION") else { continue }
-            let pos = g.numbers(fd, need(attributes, "POSITION")?, 3, mut l)?
+            let packed = g.draco(fd, p, mode, mut l)?
+            let pos = g.numbers(fd, need(attributes, "POSITION")?, 3, packed, "POSITION", mut l)?
             let n = pos.len() / 3
             let extra: Vec<Vec<f32>> = []
             let names: [str; 4] = ["NORMAL", "TEXCOORD_0", "JOINTS_0", "WEIGHTS_0"]
             let want: [u64; 4] = [3, 2, 4, 4]
             for e in 0..4 {
                 let used = if e < 2 { art } else { bones.len() > 0 }
-                let xs: Vec<f32> = if used && attributes.get(names[e]) is .Some(_) { g.numbers(fd, need(attributes, names[e])?, want[e], mut l)? } else { [] }
+                let xs: Vec<f32> = if used && attributes.get(names[e]) is .Some(_) { g.numbers(fd, need(attributes, names[e])?, want[e], packed, names[e], mut l)? } else { [] }
                 if xs.len() != n * want[e] { xs = [] }
                 extra.push(move xs)
             }
@@ -429,7 +554,8 @@ pub fn Gltf.mesh(mut g: Gltf, fd: std.os.Fd, art: bool, mut l: Load) -> Mesh nee
                 let (a, b) = if extra[1].len() > 0 { (extra[1][v * 2], extra[1][v * 2 + 1]) } else { (0.0f32, 0.0f32) }
                 out.push(at, normal, a, b)
             }
-            let ids: Vec<u32> = if p.get("indices") is .Some(_) { g.indices(fd, need(p, "indices")?, mut l)? } else { [q.to_u32() for q in 0..n] }
+            let ids: Vec<u32> = if move packed is .Some(d) { mode = 4; move d.mesh.indices }
+                else if p.get("indices") is .Some(_) { g.indices(fd, need(p, "indices")?, mut l)? } else { [q.to_u32() for q in 0..n] }
             let from = out.tri.len() / 3
             let corners = ids.len()
             let count = if mode == 4 { corners / 3 } else if corners > 2 { corners - 2 } else { 0 }

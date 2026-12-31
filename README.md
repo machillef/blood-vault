@@ -18,11 +18,12 @@ Everything on this sheet is computed by [`fixtures/main.blood`](fixtures/main.bl
 Needs Blood 0.0.28 and what it needs to link programs.
 
 ```sh
-./blood.sh build vault.main -o build/blood-vault
+./blood.sh pkg fetch
+./blood.sh build vault.main --offline --frozen -o build/blood-vault
 install -Dm755 build/blood-vault ~/.local/bin/blood-vault
 ```
 
-`blood.sh` runs the compiler with a memory cap where systemd allows it. `BLOOD` names another compiler, and `BLOOD_ENV` a file to source first.
+`pkg fetch` installs the versions in `package.lock`, including the two [Needle](NOTICE.md) decoders. Builds then work offline. `blood.sh` runs the compiler with a memory cap where systemd allows it. `BLOOD` names another compiler, and `BLOOD_ENV` a file to source first.
 
 ## Use
 
@@ -40,6 +41,10 @@ blood-vault usage --days 7                        # which commands ran, how long
 ```
 
 `blood-vault COMMAND --help` lists every argument. Answers are JSON; `search` and `duplicates` print lines unless `--json` is given.
+
+`preview` and `contact-sheet` draw glTF and GLB models with `KHR_draco_mesh_compression` (Draco 2.2), `EXT_meshopt_compression` or `KHR_meshopt_compression`. They decode geometry in memory when drawing. Scans and `inspect` use the JSON counts and bounds for these models; a rotated or skinned model can report `bounds are rough`. A damaged or oversized stream gets a card with a `not_drawn` reason.
+
+Companion files must stay inside the indexed folder, or inside the model's folder for a direct path outside the index. `preview --out` also protects the model's buffers and textures from being overwritten, including on cache hits.
 
 Hidden files, what `.gitignore` names, and build output are left out; `--hidden`, `--all` and `--build` bring them in, and `--ignore` leaves out more. Symbolic links are skipped and counted; `--follow` follows those that lead out of the folder, once each, so loops end.
 
@@ -115,13 +120,15 @@ BLOOD_PKG=fixtures ./blood.sh build fixtures.main -o ../build/fixtures
 python3 tests/run.py                              # the program against computed files
 ```
 
+For the compressed model checks alone, run `python3 tests/run.py compressed_models shared_meshopt_view draco_attribute_ids bad_compressed_models compressed_companions`. They compare previews with plain geometry, check a mixed contact sheet, exercise corrupt and oversized streams, and verify companion file handling.
+
 `tests/run.py` covers damaged files (960 with random damage), link loops, copies, filters, private modes, a damaged index, small models that name large files, edits that keep size and time, pictures aimed at sources through links, commands at the same time, what the usage record holds and that it never gets in the way, equal answers from the command line and MCP, and that no source file changes in content, mode, owner or times other than the time of last access.
 
 ## Limits
 
-- glTF files with Draco or meshopt compression or sparse accessors are not drawn; the answer says why. Models show their rest pose.
+- Models show their rest pose. Sparse glTF accessors are not supported.
 - WAV works with whole numbers, floats, A-law and mu-law. Other codings such as ADPCM are named, and get a card. So do OGG and MP3.
-- A model may use 512 MB for its files, geometry and textures. A larger one gets a card that says so.
+- A model has a 512 MiB load budget for files, geometry and textures. It includes compressed bytes, whole decoded meshopt views and an allowance for Draco's working memory. A larger one gets a card that says so.
 - SVG, video and fonts get no picture of their own.
 - Video sizes and lengths need `ffprobe` on the `PATH`. Everything else works without it.
 - Tags belong to a path, so a moved or renamed file loses them.
@@ -132,4 +139,4 @@ python3 tests/run.py                              # the program against computed
 
 ## Licence
 
-MIT. All test assets are computed, and the label font is drawn for this project.
+MIT. All test assets are computed, and the label font is drawn for this project. See [NOTICE.md](NOTICE.md) for the decoder licences to include with binary distributions.
