@@ -892,6 +892,12 @@ def compressed_companions(b):
         assert snapshot(pit) == before
         buf.write_bytes(bytes(len(data)))
         assert shown(b, path)[1]
+        # An early failure must protect images even before the material is read.
+        buf.unlink()
+        before = snapshot(pit)
+        for _ in range(2):  # newly drawn and cached failure cards
+            assert "source file" in b.fails("preview", path, "--size", 128, "--out", image)
+        assert snapshot(pit) == before
 
 
 @test

@@ -8,7 +8,7 @@ const DIM: u32 = 0x98a1ad
 /// One colour for each kind, in the order of KINDS.
 const TINTS: [u32; 11] = [0x62b6cb, 0xf2a65a, 0x8ac926, 0xe56b6f, 0xb79ced, 0x7aa2f7, 0xd9c5a0, 0x9fb3c8, 0xe0aaff, 0xc08552, 0x8a8f98]
 /// Raise this when pictures change, so that old ones are not shown.
-const EDITION: str = "4"
+const EDITION: str = "5"
 
 /// "12,044 tris · 3 clips": what tells an asset from its neighbours.
 pub fn gist(a: Asset) -> str {

@@ -110,10 +110,14 @@ priv fn fetch(g: Gltf, uri: str, mut l: Load) -> std.bytes.Bytes needs { std.sys
     l.spend(size)?
     std.sys.Fs.read_regular_bounded(path, size) catch { _ => fail Broken { says: "\"${leaf(path)}\" cannot be read" } }
 }
-/// The real path and the size of a file that the model names.
-priv fn locate(g: Gltf, uri: str, mut l: Load) -> (str, u64) needs { std.sys.Fs } fails { Broken } {
+priv fn companion_name(uri: str) -> str {
     let name: str = ""
     std.url.decode_segment(uri, mut name) catch { std.Malformed { .. } => { name = uri.clone() } }
+    name
+}
+/// The real path and the size of a file that the model names.
+priv fn locate(g: Gltf, uri: str, mut l: Load) -> (str, u64) needs { std.sys.Fs } fails { Broken } {
+    let name = companion_name(uri)
     let asked = std.path.join(g.dir, name)
     // Also when it is missing, so that a picture is drawn again once it is there.
     l.name(asked)
@@ -484,6 +488,18 @@ priv fn Gltf.material(g: Gltf, fd: std.os.Fd, id: u64, mut l: Load, mut mesh: Me
 
 /// The whole scene in its rest pose. `art` also loads materials and textures.
 pub fn Gltf.mesh(mut g: Gltf, fd: std.os.Fd, art: bool, mut l: Load) -> Mesh needs { std.sys.Fs } fails { Broken } {
+    // Even an error card can be exported. Protect all declared companions
+    // before the first missing buffer or damaged stream can stop the draw.
+    if art {
+        for key in ["buffers", "images"] {
+            for i in 0..g.items(key) {
+                let uri = txt(nth(all(g.doc.root(), key)?, i)?, "uri")
+                if uri != "" && !uri.starts_with("data:") {
+                    l.name(std.path.join(g.dir, companion_name(uri)))
+                }
+            }
+        }
+    }
     g.load(mut l)?
     let out = Mesh.new()
     let materials = g.items("materials")
